@@ -274,6 +274,34 @@ def test_orchestrator_retries_tool_call_returned_as_text(config, sandbox):
     assert result.orchestrator.tool_errors == {"unrecognized_call": 1}
 
 
+def test_orchestrator_preserves_tokens_after_successful_and_rejected_calls(config, sandbox):
+    config.orchestrator.preserve_token_history = True
+    accepted = reply(tool="assign_task", arguments={"profile": "research", "prompt": "Inspect"})
+    rejected = reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Edit", "homebody": "extra"})
+    final = reply("Done")
+    for response, prompt, completion in (
+        (accepted, [1], [271, 2665]),
+        (rejected, [1, 271, 2665, 2], [13, 87020, 5495, 15115]),
+        (final, [1, 271, 2665, 2, 13, 87020, 5495, 15115, 3], [9]),
+    ):
+        response.prompt_token_ids = prompt
+        response.choices[0].token_ids = completion
+    root = Client([accepted, rejected, final])
+    worker = Client([reply("Inspected")])
+
+    result = Orchestrator(config, root, worker, sandbox).run("Issue")
+
+    assert [m["role"] for m in root.requests[0]["messages"]] == ["system", "user"]
+    assert root.requests[1]["extra_body"]["prompt_prefix_token_ids"] == [1, 271, 2665]
+    assert [m["role"] for m in root.requests[1]["messages"]] == ["tool"]
+    assert "Inspected" in root.requests[1]["messages"][0]["content"]
+    assert root.requests[2]["extra_body"]["prompt_prefix_token_ids"] == [1, 271, 2665, 2, 13, 87020, 5495, 15115]
+    assert [m["role"] for m in root.requests[2]["messages"]] == ["tool"]
+    assert "homebody" in root.requests[2]["messages"][0]["content"]
+    assert len(result.assignments) == 1
+    assert result.orchestrator.summary == "Done"
+
+
 def test_worker_retries_unparsed_tool_call(config, sandbox):
     client = Client([reply("Attempting Bash", finish="tool_calls"), reply("Done")])
     worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
@@ -419,16 +447,22 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
     task_prompt = "Fix addition" if fixes_bug else "Locate the arithmetic mistake and explain it"
     command = "sed -i.bak 's/a - b/a + b/' calc.py && rm calc.py.bak" if fixes_bug else "cat calc.py"
     score = 0.75 if fixes_bug else 1.0
+    reasoning_details = [{"type": "reasoning.text", "text": "Provider reasoning details"}]
     commands = [
         reply(
             tool="bash",
             arguments={"command": command + (" && printf helper > helper.py" if fixes_bug else "")},
+            reasoning_details=reasoning_details,
         ),
         reply("Fixed calc.py" if fixes_bug else "Found subtraction in calc.py; no fix requested"),
     ]
     replies = {
         "gateway.invalid": [
-            reply(tool="assign_task", arguments={"profile": "fix", "prompt": task_prompt}),
+            reply(
+                tool="assign_task",
+                arguments={"profile": "fix", "prompt": task_prompt},
+                reasoning_details=reasoning_details,
+            ),
             reply("Fixed"),
         ],
         "workers.invalid": commands,
@@ -483,6 +517,10 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
         assert choose.call_args.args[1] == "Fix addition"
     saved_text = rollout_result.read_text()
     saved = json.loads(saved_text)
+    for request in requests[2:4]:
+        assert any(
+            message.get("reasoning_details") == reasoning_details for message in json.loads(request.content)["messages"]
+        )
     assert saved["reward"] == int(fixes_bug)
     assert saved["reward_computed"] is True
     assert saved["reward_published"] is True
@@ -756,6 +794,7 @@ def test_build_agent_config_resolves_interpolations_and_overrides():
     parsed = AgentSettings.model_validate_json(encoded)
     assert parsed.orchestrator.temperature == 0.42
     assert parsed.orchestrator.max_turns == 10
+    assert parsed.orchestrator.preserve_token_history
     assert parsed.oracle.checkpoint is None
     assert parsed.subagent.api_key_env == "POLZA_API_KEY"
 

@@ -124,7 +124,13 @@ async def forward_request(
         log.debug("Proxying request", rollout_id=rollout_id, model=server.model, path=upstream_path)
 
         started_at = time.perf_counter()
-        response = await _send_upstream_with_retries(client=client, url=url, body=body)
+        prefix = body.pop("prompt_prefix_token_ids", None)
+        if prefix is None:
+            response = await _send_upstream_with_retries(client=client, url=url, body=body)
+        else:
+            if upstream_path != "chat/completions" or not isinstance(prefix, list) or not prefix:
+                raise HTTPException(status_code=400, detail="Expected a nonempty token prefix for chat continuation")
+            response = await _continue_chat(client, server.endpoint.rstrip("/"), body, prefix)
         latency_ms = (time.perf_counter() - started_at) * 1000
         response_body = (
             response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
@@ -147,6 +153,53 @@ async def forward_request(
     finally:
         if pause_state is not None:
             await _dec_inflight(pause_state)
+
+
+async def _continue_chat(
+    client: httpx.AsyncClient, endpoint: str, body: dict[str, Any], prefix: list[int]
+) -> httpx.Response:
+    """Render new messages, generate from the exact prefix, and reuse vLLM's chat parser."""
+    chat_request = {
+        **body,
+        "chat_template_kwargs": {**(body.get("chat_template_kwargs") or {}), "agl_continue_turn": True},
+    }
+    chat_url = f"{endpoint}/chat/completions"
+    rendered = await _send_upstream_with_retries(client=client, url=f"{chat_url}/render", body=chat_request)
+    if not rendered.is_success:
+        return rendered
+    generation_request = rendered.json()
+    suffix = generation_request["token_ids"]
+    # The continuation template starts with the assistant-end token. The model may have emitted it already.
+    if prefix[-1] == suffix[0]:
+        suffix = suffix[1:]
+    prompt_ids = prefix + suffix
+    generation_request["token_ids"] = prompt_ids
+
+    generate_url = f"{endpoint.removesuffix('/v1')}/inference/v1/generate"
+    generated = await _send_upstream_with_retries(client=client, url=generate_url, body=generation_request)
+    if not generated.is_success:
+        return generated
+    generation = generated.json()
+    parsed = await _send_upstream_with_retries(
+        client=client,
+        url=f"{chat_url}/derender",
+        body={
+            "model": body["model"],
+            "generate_response": generation,
+            "prompt_tokens": len(prompt_ids),
+            "chat_request": chat_request,
+        },
+    )
+    if not parsed.is_success:
+        return parsed
+
+    response = parsed.json()
+    response["prompt_token_ids"] = prompt_ids
+    for choice, raw_choice in zip(response["choices"], generation["choices"], strict=True):
+        choice["token_ids"] = raw_choice["token_ids"]
+        if body.get("return_routed_experts") and raw_choice.get("routed_experts") is not None:
+            choice["routed_experts"] = raw_choice["routed_experts"]
+    return httpx.Response(status_code=parsed.status_code, json=response, extensions=generated.extensions)
 
 
 def _pop_routed_experts(response_body: dict[str, Any]) -> Any:

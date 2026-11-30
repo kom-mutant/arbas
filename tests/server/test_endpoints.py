@@ -366,6 +366,66 @@ def test_proxy_completion_endpoint(client: TestClient, auth_headers: dict[str, s
     assert events[0]["data"]["response_token_ids"] == [2]
 
 
+@pytest.mark.parametrize("emitted_end", [True, False])
+def test_proxy_chat_continuation_preserves_tokens_and_logprobs(client, auth_headers, monkeypatch, emitted_end):
+    prefix = [1, 271, 2665] + ([7] if emitted_end else [])
+    prompt = [1, 271, 2665, 7, 8, 9]
+    choice = {"index": 0, "finish_reason": "stop", "token_ids": [13, 87020]}
+    logprobs = {"content": [{"logprob": -0.3}, {"logprob": -0.5}]}
+    rendered = {"token_ids": [7, 8, 9], "sampling_params": {"temperature": 1.0}, "model": MODEL_NAME}
+    generated = {"request_id": "chatcmpl-1", "choices": [choice]}
+    tool_calls = [{"id": "call-1", "type": "function", "function": {"name": "assign_task", "arguments": "{}"}}]
+    path_calls = []
+
+    async def fake_upstream(*, client, url, body):
+        path_calls.append(url)
+        if url.endswith("/render"):
+            assert body["messages"] == [{"role": "tool", "tool_call_id": "prior-call", "content": "Result"}]
+            assert body["chat_template_kwargs"] == {"agl_continue_turn": True}
+            assert body["logprobs"] is True
+            assert "prompt_prefix_token_ids" not in body
+            return httpx.Response(200, json=rendered)
+        if url == "http://model.test/inference/v1/generate":
+            assert body == {**rendered, "token_ids": prompt}
+            return httpx.Response(200, json=generated)
+        assert url.endswith("/derender")
+        assert body["generate_response"] == generated
+        assert body["prompt_tokens"] == len(prompt)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "tool_calls": tool_calls}, "logprobs": logprobs}]},
+        )
+
+    monkeypatch.setattr("agentlightning.server.proxy._send_upstream_with_retries", fake_upstream)
+    rollout_id = _rollout(client, auth_headers)["rollout_id"]
+    client.post(
+        "/api/models",
+        json=[{"model": MODEL_NAME, "endpoint": "http://model.test/v1", "version": 3}],
+        headers=auth_headers,
+    )
+    response = client.post(
+        f"/proxy/rollout/{rollout_id}/attempt/0/mode/train/openai/v1/chat/completions",
+        json={
+            "messages": [{"role": "tool", "tool_call_id": "prior-call", "content": "Result"}],
+            "prompt_prefix_token_ids": prefix,
+        },
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["prompt_token_ids"] == prompt
+    assert response.json()["choices"][0]["message"]["tool_calls"] == tool_calls
+    assert path_calls == [
+        "http://model.test/v1/chat/completions/render",
+        "http://model.test/inference/v1/generate",
+        "http://model.test/v1/chat/completions/derender",
+    ]
+    events = client.get(f"/api/rollouts/{rollout_id}/events", params={"format": "triplet"}, headers=auth_headers).json()
+    event = events[0]["data"]
+    assert event["prompt_token_ids"] == prompt
+    assert event["response_token_ids"] == [13, 87020]
+    assert event["response_log_probs"] == [-0.3, -0.5]
+
+
 @pytest.mark.parametrize("payload", ['"bad"', "[]", "42", "null"])
 def test_proxy_rejects_non_object_json_body(
     client: TestClient,

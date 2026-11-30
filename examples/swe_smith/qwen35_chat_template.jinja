@@ -42,7 +42,9 @@
 {%- if not messages %}
     {{- raise_exception('No messages provided.') }}
 {%- endif %}
-{%- if tools and tools is iterable and tools is not mapping %}
+{%- if agl_continue_turn|default(false) %}
+    {{- '<|im_end|>\n' }}
+{%- elif tools and tools is iterable and tools is not mapping %}
     {{- '<|im_start|>system\n' }}
     {{- "# Tools\n\nYou have access to the following functions:\n\n<tools>" }}
     {%- for tool in tools %}

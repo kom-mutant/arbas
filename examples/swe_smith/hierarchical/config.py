@@ -12,6 +12,7 @@ class OrchestratorSettings(ModelSettings):
     model_config = ConfigDict(extra="forbid")
 
     max_turns: int = Field(ge=1)
+    preserve_token_history: bool = False
 
 
 class SubagentSettings(ModelSettings):
@@ -128,6 +129,8 @@ def load_config() -> Config:
     settings = AgentSettings.model_validate_json(raw)
 
     direct_url = env.get("ORCHESTRATOR_BASE_URL")
+    if direct_url:
+        settings.orchestrator.preserve_token_history = False
     key_variable = "ORCHESTRATOR_API_KEY" if direct_url else "AGL_KEY"
     orchestrator_key = env.get(key_variable)
     if not orchestrator_key:

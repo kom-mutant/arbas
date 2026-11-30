@@ -1,10 +1,10 @@
 experiment:
-  name: swe-smith-2b
+  name: swe-smith-4b
 
 data:
   train_files: train.jsonl
   val_files: val.jsonl
-  max_train_instances: 1
+  max_train_instances: 2
   train_batch_size: 1
   max_prompt_length: 16384
   max_response_length: 16384
@@ -67,7 +67,7 @@ agents:
 
 actor_rollout_ref:
   model:
-    path: Qwen/Qwen3.5-2B
+    path: Qwen/Qwen3.5-4B
     lora_rank: 32
     lora_alpha: 32
     lora:

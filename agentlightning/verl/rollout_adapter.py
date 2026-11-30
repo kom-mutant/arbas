@@ -593,6 +593,17 @@ class RolloutAdapter:
                         continue
 
                     if len(merge_mismatch_rows) < _TRACE_MERGE_MISMATCH_WANDB_LIMIT:
+                        token_offset = 0
+                        for previous_token, prompt_token in zip(current_context, prompt_ids, strict=False):
+                            if previous_token != prompt_token:
+                                break
+                            token_offset += 1
+                        print(
+                            f"Trajectory split: step={global_steps} rollout_id={rollout.rollout_id} "
+                            f"turn_index={turn_index} token_offset={token_offset} "
+                            f"previous_tokens={current_context[token_offset : token_offset + 4]} "
+                            f"prompt_tokens={prompt_ids[token_offset : token_offset + 4]}"
+                        )
                         merge_mismatch_rows.append(
                             {
                                 "global_steps": global_steps,

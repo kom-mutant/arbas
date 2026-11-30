@@ -50,7 +50,22 @@ def build_agent_config(config_path: Path | DictConfig, config_overrides: Sequenc
     agents = OmegaConf.to_container(experiment.agents, resolve=True)
     if not isinstance(agents, dict):
         raise ValueError("agents section in config must be a mapping")
-    return AgentSettings.model_validate(agents).model_dump_json()
+    settings = AgentSettings.model_validate(agents)
+    model_path = str(OmegaConf.select(experiment, "actor_rollout_ref.model.path", default=""))
+    settings.orchestrator.preserve_token_history = (
+        _uses_qwen35(model_path)
+        and OmegaConf.select(experiment, "actor_rollout_ref.rollout.name") == "vllm"
+        and not OmegaConf.select(experiment, "actor_rollout_ref.rollout.engine_kwargs.vllm.chat_template")
+    )
+    return settings.model_dump_json()
+
+
+def _uses_qwen35(model_path: str) -> bool:
+    model_config = Path(model_path) / "config.json"
+    model_type = (
+        json.loads(model_config.read_text()).get("model_type") if model_path and model_config.is_file() else None
+    )
+    return model_type in {"qwen3_5", "qwen3_5_moe"} if model_type else "qwen3.5" in model_path.lower()
 
 
 def _project(instance: dict[str, Any], agent_config_json: str, run_name: str) -> dict[str, Any]:
@@ -128,16 +143,13 @@ def build_config(
         config.agentlightning.agl_key = agl_key
 
     model_path = str(config.actor_rollout_ref.model.path)
-    model_config = Path(model_path) / "config.json"
-    model_type = json.loads(model_config.read_text()).get("model_type") if model_config.is_file() else None
-    uses_qwen35 = model_type in {"qwen3_5", "qwen3_5_moe"} if model_type else "qwen3.5" in model_path.lower()
     vllm_defaults = (
         {
             "tool_call_parser": "qwen3_coder",
             "reasoning_parser": "qwen3",
             "chat_template": str(EXAMPLE_DIR / "qwen35_chat_template.jinja"),
         }
-        if uses_qwen35
+        if _uses_qwen35(model_path)
         else {
             "tool_call_parser": "hermes",
             "chat_template": str(EXAMPLE_DIR / "swe_smith_chat_template.jinja"),
@@ -171,7 +183,6 @@ def prepare_ray(config: DictConfig) -> None:
 
     env_path = "ray_kwargs.ray_init.runtime_env.env_vars"
     defaults = get_ppo_ray_runtime_env()["env_vars"]
-    # Agent Lightning replaces the whole env_vars map if the config supplies one.
     env_vars = OmegaConf.merge(defaults, OmegaConf.select(config, env_path))
     if ipc_dir := os.environ.get("VERL_WEIGHT_TRANSFER_IPC_DIR"):
         env_vars.VERL_WEIGHT_TRANSFER_IPC_DIR = ipc_dir

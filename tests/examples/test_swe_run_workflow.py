@@ -1153,6 +1153,8 @@ def test_qwen35_chat_template_is_prefix_preserving():
     )
     p1 = tmpl.render(messages=msgs[:4], tools=tools, add_generation_prompt=True)
     assert p1.startswith(ctx0)
+    suffix = tmpl.render(messages=msgs[3:4], tools=tools, add_generation_prompt=True, agl_continue_turn=True)
+    assert suffix == "<|im_end|>\n" + p1[len(ctx0) :]
     ctx1 = (
         p1
         + "</think>\n\n<tool_call>\n<function=assign_task>\n"
@@ -1161,6 +1163,8 @@ def test_qwen35_chat_template_is_prefix_preserving():
     )
     p2 = tmpl.render(messages=msgs[:7], tools=tools, add_generation_prompt=True)
     assert p2.startswith(ctx1)
+    suffix = tmpl.render(messages=msgs[5:7], tools=tools, add_generation_prompt=True, agl_continue_turn=True)
+    assert suffix == "<|im_end|>\n" + p2[len(ctx1) :]
     p3 = tmpl.render(messages=msgs, tools=tools, add_generation_prompt=False)
     assert p3.startswith(p2)
     assert "<think>\nFirst step\n\n</think>" in p3

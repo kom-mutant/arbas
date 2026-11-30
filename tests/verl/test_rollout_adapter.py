@@ -264,7 +264,7 @@ def test_trajectory_aggregation_preserves_input_log_probs(prefix_mismatch: bool,
 
 
 def test_trajectory_prefix_mismatch_uploads_trace_merge_table_to_wandb(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     logged: list[tuple[dict[str, FakeTable], int]] = []
     _install_fake_wandb(monkeypatch, logged)
@@ -284,6 +284,10 @@ def test_trajectory_prefix_mismatch_uploads_trace_merge_table_to_wandb(
 
     batch, metrics = _adapter().get_train_data_batch([rollout], global_steps=17)
 
+    assert (
+        "Trajectory split: step=17 rollout_id=r1 turn_index=1 token_offset=0 "
+        "previous_tokens=[1, 2] prompt_tokens=[9]" in capsys.readouterr().out
+    )
     assert metrics["training/n_unmerged_rollouts"] == 1
     assert metrics["training/n_trace_merge_mismatch_rows"] == 1
     assert batch.batch["prompts"].tolist() == [[0, 0, 0, 1], [0, 0, 0, 9]]

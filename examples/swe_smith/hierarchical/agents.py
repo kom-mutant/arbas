@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from openai import APIError, OpenAI, RateLimitError
+from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, ValidationError
 
 from .config import Config
@@ -84,23 +85,37 @@ class Orchestrator:
                 {"role": "user", "content": problem},
             ],
         )
+        prefix: list[int] | None = [] if self.config.orchestrator.preserve_token_history else None
+        new_messages_start = 0
         for _ in range(self.config.orchestrator.max_turns):
             try:
-                choice = _query(
+                response = _query(
                     self.client,
                     self.config.orchestrator,
                     result,
                     ORCHESTRATOR_TOOLS,
                     self.config.sandbox.gateway_wait_s,
                     parallel_tool_calls=False,
+                    message_start=new_messages_start,
+                    prompt_prefix_token_ids=prefix,
                 )
             except APIError as exc:
                 result.status, result.error = "failed", str(exc)
                 break
 
+            choice = response.choices[0]
             if choice.finish_reason not in ("stop", "tool_calls"):
                 result.status, result.error = "failed", f"Incomplete response: {choice.finish_reason}"
                 break
+
+            if prefix is not None:
+                prompt = getattr(response, "prompt_token_ids", None)
+                completion = getattr(choice, "token_ids", None)
+                if prompt is None or completion is None:
+                    result.status, result.error = "failed", "Gateway response omitted prompt or completion token IDs"
+                    break
+                prefix = prompt + completion
+                new_messages_start = len(result.messages)
 
             message = choice.message
             if message.tool_calls:
@@ -198,7 +213,7 @@ class SubAgent:
                     }
                 )
             try:
-                choice = _query(
+                response = _query(
                     self.client,
                     settings,
                     result,
@@ -209,6 +224,7 @@ class SubAgent:
                 result.status, result.error = "failed", str(exc)
                 break
 
+            choice = response.choices[0]
             if choice.finish_reason not in ("stop", "tool_calls"):
                 result.status, result.error = "failed", f"Incomplete response: {choice.finish_reason}"
                 break
@@ -330,15 +346,20 @@ def _query(
     gateway_wait: float = 0,
     *,
     parallel_tool_calls: bool = False,
-) -> Any:
+    message_start: int = 0,
+    prompt_prefix_token_ids: list[int] | None = None,
+) -> ChatCompletion:
     request = settings.request_kwargs()
     if tools:
         request.update(tools=tools, parallel_tool_calls=parallel_tool_calls)
+    if prompt_prefix_token_ids:
+        request.setdefault("extra_body", {})["prompt_prefix_token_ids"] = prompt_prefix_token_ids
 
+    messages = result.messages[message_start:]
     started = time.monotonic()
     while True:
         try:
-            response = client.chat.completions.create(messages=result.messages, **request)
+            response = client.chat.completions.create(messages=messages, **request)
             break
         except RateLimitError as exc:
             delay = _gateway_retry_delay(exc)
@@ -356,7 +377,7 @@ def _query(
             include={"role", "content", "tool_calls", "reasoning", "reasoning_content", "reasoning_details"},
         )
     )
-    return choice
+    return response
 
 
 def _tool_reply(result: AgentRunResult, call: Any, output: str) -> None:

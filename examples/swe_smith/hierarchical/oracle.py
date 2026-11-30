@@ -18,6 +18,117 @@ import numpy as np
 from .config import Config
 from .types import AgentSpec, AssignmentResult, ModelSettings, TaskAssignment
 
+
+class ModelRouter:
+    """Routes subagent assignments across candidate models and persists LinUCB state."""
+
+    def __init__(self, config: Config, *, run_dir: Path | None = None) -> None:
+        oracle = config.oracle
+        self.models = list(oracle.models)
+        if oracle.checkpoint:
+            self.checkpoint = Path(oracle.checkpoint)
+        elif run_dir is not None:
+            self.checkpoint = run_dir / "oracle" / "linucb.pkl"
+        else:
+            raise ValueError("oracle.checkpoint must be set when run_dir is not provided")
+        self.learn = oracle.learn and config.mode != "val"
+        self.seed = oracle.seed
+        self.cost_weight = oracle.cost_weight
+        self.cost_ref = oracle.cost_ref
+        self.score_source = "semantic_judge" if oracle.feedback == "semantic" else "final_swe_raw_reward"
+        self.features = HashingFeatures()
+        self.selector = self._load()
+        self.episode_id = uuid4().hex
+        self.choices: list[tuple[np.ndarray, dict[str, Any]]] = []
+
+    def _load(self) -> LinUCB:
+        if not self.checkpoint.exists():
+            return LinUCB(self.models, dim=self.features.dim, seed=self.seed)
+        selector = LinUCB.load(self.checkpoint)
+        if selector.models != self.models:
+            raise ValueError("oracle.models differs from the checkpoint pool; use a new oracle.checkpoint")
+        return selector
+
+    @contextmanager
+    def _training_state(self) -> Iterator[LinUCB]:
+        self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        with self.checkpoint.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.selector = self._load()
+            yield self.selector
+            self._save()
+
+    def _save(self) -> None:
+        # Readers never see a partial file: write to a unique sibling, then atomically replace.
+        fd, temporary = tempfile.mkstemp(dir=self.checkpoint.parent, prefix=f".{self.checkpoint.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as file:
+                pickle.dump(self.selector, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, self.checkpoint)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+
+    def select(
+        self,
+        problem: str,
+        agent: AgentSpec,
+        assignment: TaskAssignment,
+        defaults: ModelSettings,
+    ) -> ModelSettings:
+        prompt = (
+            f"Profile: {agent.profile}\nTask: {assignment.prompt}\n"
+            f"Original issue: {problem[:1000]}\nContext: {assignment.context}"
+        )
+        features = self.features(prompt)
+        model = self.selector.select(features)
+        decision: dict[str, Any] = {
+            "program_id": f"{self.episode_id}:{len(self.choices)}",
+            "agent_name": agent.name,
+            "profile": agent.profile,
+            "model": model,
+            "prompt": prompt,
+            "features": features.tolist(),
+        }
+        self.choices.append((features, decision))
+        return defaults.model_copy(update={"model": model})
+
+    def feedback(self, scores: Sequence[float | None], results: Sequence[AssignmentResult]) -> None:
+        for (_, decision), result, score in zip(self.choices, results, scores, strict=True):
+            cost = result.usage.completion_tokens
+            reward = oracle_reward(score, cost, self.cost_weight, self.cost_ref) if score is not None else None
+            decision.update(
+                score=score,
+                cost=cost,
+                reward=reward,
+                status=result.status,
+                learned=False,
+            )
+        scored = [(features, decision) for features, decision in self.choices if decision["reward"] is not None]
+        if not self.learn or not scored:
+            return
+
+        # One locked read-modify-write per episode merges this episode into whatever others have learned.
+        with self._training_state() as selector:
+            for _, decision in self.choices:
+                selector.record_selection(decision["model"])
+            for features, decision in scored:
+                selector.update(features, decision["model"], decision["reward"])
+                decision["learned"] = True
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "learning": self.learn,
+            "checkpoint": str(self.checkpoint),
+            "score_source": self.score_source,
+            "cost_unit": "completion_tokens",
+            "decisions": [decision for _, decision in self.choices],
+            "selector": self.selector.state(),
+        }
+
+
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]+|\d+|[^\sA-Za-z0-9_]")
 
 
@@ -132,108 +243,3 @@ class LinUCB:
     def load(path: str | Path) -> LinUCB:
         with open(path, "rb") as f:
             return pickle.load(f)
-
-
-class ModelRouter:
-    """Routes subagent assignments across candidate models and persists LinUCB state."""
-
-    def __init__(self, config: Config) -> None:
-        oracle = config.oracle
-        self.models = list(oracle.models)
-        self.checkpoint = Path(oracle.checkpoint)
-        self.learn = oracle.learn and config.mode != "val"
-        self.seed = oracle.seed
-        self.cost_weight = oracle.cost_weight
-        self.cost_ref = oracle.cost_ref
-        self.score_source = "semantic_judge" if oracle.feedback == "semantic" else "final_swe_raw_reward"
-        self.features = HashingFeatures()
-        self.selector = self._load()
-        self.episode_id = uuid4().hex
-        self.choices: list[tuple[np.ndarray, dict[str, Any]]] = []
-
-    def _load(self) -> LinUCB:
-        if not self.checkpoint.exists():
-            return LinUCB(self.models, dim=self.features.dim, seed=self.seed)
-        selector = LinUCB.load(self.checkpoint)
-        if selector.models != self.models:
-            raise ValueError("oracle.models differs from the checkpoint pool; use a new oracle.checkpoint")
-        return selector
-
-    @contextmanager
-    def _training_state(self) -> Iterator[LinUCB]:
-        self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        with self.checkpoint.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.selector = self._load()
-            yield self.selector
-            self._save()
-
-    def _save(self) -> None:
-        # Readers never see a partial file: write to a unique sibling, then atomically replace.
-        fd, temporary = tempfile.mkstemp(dir=self.checkpoint.parent, prefix=f".{self.checkpoint.name}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as file:
-                pickle.dump(self.selector, file)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, self.checkpoint)
-        except BaseException:
-            Path(temporary).unlink(missing_ok=True)
-            raise
-
-    def select(
-        self,
-        problem: str,
-        agent: AgentSpec,
-        assignment: TaskAssignment,
-        defaults: ModelSettings,
-    ) -> ModelSettings:
-        prompt = (
-            f"Profile: {agent.profile}\nTask: {assignment.prompt}\n"
-            f"Original issue: {problem[:1000]}\nContext: {assignment.context}"
-        )
-        features = self.features(prompt)
-        model = self.selector.select(features)
-        decision: dict[str, Any] = {
-            "program_id": f"{self.episode_id}:{len(self.choices)}",
-            "agent_name": agent.name,
-            "profile": agent.profile,
-            "model": model,
-            "prompt": prompt,
-            "features": features.tolist(),
-        }
-        self.choices.append((features, decision))
-        return defaults.model_copy(update={"model": model})
-
-    def feedback(self, scores: Sequence[float | None], results: Sequence[AssignmentResult]) -> None:
-        for (_, decision), result, score in zip(self.choices, results, scores, strict=True):
-            cost = result.usage.completion_tokens
-            reward = oracle_reward(score, cost, self.cost_weight, self.cost_ref) if score is not None else None
-            decision.update(
-                score=score,
-                cost=cost,
-                reward=reward,
-                status=result.status,
-                learned=False,
-            )
-        scored = [(features, decision) for features, decision in self.choices if decision["reward"] is not None]
-        if not self.learn or not scored:
-            return
-
-        # One locked read-modify-write per episode merges this episode into whatever others have learned.
-        with self._training_state() as selector:
-            for _, decision in self.choices:
-                selector.record_selection(decision["model"])
-            for features, decision in scored:
-                selector.update(features, decision["model"], decision["reward"])
-                decision["learned"] = True
-
-    def report(self) -> dict[str, Any]:
-        return {
-            "learning": self.learn,
-            "checkpoint": str(self.checkpoint),
-            "score_source": self.score_source,
-            "cost_unit": "completion_tokens",
-            "decisions": [decision for _, decision in self.choices],
-            "selector": self.selector.state(),
-        }

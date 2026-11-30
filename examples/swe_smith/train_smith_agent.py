@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import importlib.resources
 import json
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,16 +18,20 @@ from .hierarchical.config import AgentSettings
 EXAMPLE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = EXAMPLE_DIR / "training.yaml"
 DATA_SOURCE = "swe_smith"
-TRAIN_BACKEND = "fsdp"
 
-INSTANCE_FIELDS = (
-    "instance_id",
-    "problem_statement",
-    "image_name",
-    "repo",
-    "FAIL_TO_PASS",
-    "PASS_TO_PASS",
-)
+
+def main() -> None:
+    args, config_overrides = parse_args()
+    run_name = args.run_name or "run"
+    experiment = resolve_experiment(args.config, config_overrides)
+    agent_config_json = build_agent_config(experiment)
+    config = build_config(
+        config_path=experiment,
+        agl_base_url=args.agl_base_url,
+        agl_key=args.agl_key,
+        run_name=run_name,
+    )
+    train(config, agent_config_json=agent_config_json, run_name=run_name)
 
 
 def log(message: str) -> None:
@@ -36,9 +39,7 @@ def log(message: str) -> None:
 
 
 def resolve_experiment(config_source: Path | DictConfig, config_overrides: Sequence[str] = ()) -> DictConfig:
-    experiment = (
-        copy.deepcopy(config_source) if isinstance(config_source, DictConfig) else load_experiment_config(config_source)
-    )
+    experiment = load_experiment_config(config_source) if isinstance(config_source, Path) else config_source
     if config_overrides:
         experiment = OmegaConf.merge(experiment, OmegaConf.from_dotlist(list(config_overrides)))
     return experiment
@@ -53,21 +54,25 @@ def build_agent_config(config_path: Path | DictConfig, config_overrides: Sequenc
 
 
 def _project(instance: dict[str, Any], agent_config_json: str, run_name: str) -> dict[str, Any]:
-    row = {field: instance.get(field) for field in INSTANCE_FIELDS}
-    row["eval_meta"] = json.dumps(
-        {
-            "instance_id": instance.get("instance_id"),
-            "repo": instance.get("repo"),
-            "FAIL_TO_PASS": instance.get("FAIL_TO_PASS") or [],
-            "PASS_TO_PASS": instance.get("PASS_TO_PASS") or [],
-        },
-        ensure_ascii=False,
-    )
-    row["arbas_agent_config"] = agent_config_json
-    row["agl_run_name"] = run_name
-    row["data_source"] = DATA_SOURCE
-    row["data_id"] = str(instance.get("instance_id", ""))
-    return row
+    instance_id = str(instance.get("instance_id") or "")
+    return {
+        "instance_id": instance_id,
+        "data_id": instance_id,
+        "data_source": DATA_SOURCE,
+        "image_name": instance.get("image_name"),
+        "problem_statement": instance.get("problem_statement"),
+        "eval_meta": json.dumps(
+            {
+                "instance_id": instance_id,
+                "repo": instance.get("repo") or "",
+                "FAIL_TO_PASS": instance.get("FAIL_TO_PASS") or [],
+                "PASS_TO_PASS": instance.get("PASS_TO_PASS") or [],
+            },
+            ensure_ascii=False,
+        ),
+        "arbas_agent_config": agent_config_json,
+        "agl_run_name": run_name,
+    }
 
 
 def load_split_file(
@@ -96,15 +101,12 @@ def build_config(
     with initialize_config_dir(config_dir=str(verl_pkg), version_base=None):
         base_cfg = compose(config_name="config")
 
-    overrides = resolve_experiment(config_path, config_overrides)
-    experiment_section = overrides.pop("experiment", None)
-    overrides.pop("agents", None)
+    experiment = resolve_experiment(config_path, config_overrides)
     experiment_name = (
-        (experiment_section.get("name") if isinstance(experiment_section, Mapping) else None)
-        or OmegaConf.select(overrides, "trainer.experiment_name")
+        OmegaConf.select(experiment, "experiment.name")
+        or OmegaConf.select(experiment, "trainer.experiment_name")
         or base_cfg.trainer.experiment_name
     )
-
     OmegaConf.set_struct(base_cfg, False)
     base_cfg.agentlightning.local.agent_class = "examples.swe_smith.hierarchical.run:RolloutWorker"
     base_cfg.agentlightning.local.env_map = {
@@ -115,8 +117,10 @@ def build_config(
         "AGL_RUN_NAME": "input.agl_run_name",
         "DATA_ID": "input.data_id",
     }
-    config = OmegaConf.merge(base_cfg, overrides)
+    config = OmegaConf.merge(base_cfg, experiment)
     OmegaConf.set_struct(config, False)
+    config.pop("experiment", None)
+    config.pop("agents", None)
 
     if agl_base_url:
         config.agentlightning.agl_base_url = agl_base_url
@@ -148,24 +152,17 @@ def build_config(
     )
 
     rollout_mode = config.actor_rollout_ref.rollout.mode
-    exp_full_name = f"{experiment_name}_{rollout_mode}_{Path(model_path).name}_{TRAIN_BACKEND}"
+    strategy = str(OmegaConf.select(config, "actor_rollout_ref.actor.strategy") or "fsdp")
+    exp_full_name = f"{experiment_name}_{rollout_mode}_{Path(model_path).name}_{strategy}"
     if run_name:
         exp_full_name += f"_{run_name}"
     config.trainer.experiment_name = exp_full_name
     if os.environ.get("AGL_RUN_DIR"):
         config.trainer.default_local_dir = str(Path(os.environ["AGL_RUN_DIR"]) / "checkpoints")
 
-    rollout = config.actor_rollout_ref.rollout
-    if rollout.name != "vllm":
-        raise ValueError("Training requires rollout.name=vllm.")
-    if uses_qwen35 and OmegaConf.select(rollout, "engine_kwargs.vllm.gdn_prefill_backend") != "triton":
-        raise ValueError("This vLLM profile requires gdn_prefill_backend=triton.")
-    if OmegaConf.select(config, "ray_kwargs.ray_init.address") != "local":
-        raise ValueError("Training requires its own local Ray instance.")
-    env_vars = config.ray_kwargs.ray_init.runtime_env.env_vars
-    if str(env_vars.MAX_JOBS) not in {"1", "2"}:
-        raise ValueError("MAX_JOBS must be 1 or 2 for training on the shared GPU server.")
-    env_vars.MAX_JOBS = str(env_vars.MAX_JOBS)
+    env_vars = OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars")
+    if env_vars is not None and env_vars.get("MAX_JOBS") is not None:
+        env_vars.MAX_JOBS = str(env_vars.MAX_JOBS)
     return config
 
 
@@ -184,8 +181,9 @@ def prepare_ray(config: DictConfig) -> None:
 
 
 def train(config: DictConfig, *, agent_config_json: str, run_name: str) -> None:
-    runtime_env = config.ray_kwargs.ray_init.runtime_env.env_vars
-    os.environ["MAX_JOBS"] = str(runtime_env.MAX_JOBS)
+    max_jobs = OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS")
+    if max_jobs is not None:
+        os.environ["MAX_JOBS"] = str(max_jobs)
 
     import ray
 
@@ -204,7 +202,7 @@ def train(config: DictConfig, *, agent_config_json: str, run_name: str) -> None:
         train_dataset = select_distinct_instances(train_dataset, count)
     val_dataset = load_split_file(val_dataset_path, agent_config_json=agent_config_json, run_name=run_name)
     instances = train_dataset + val_dataset
-    distinct_repos = sorted({row["repo"] for row in instances})
+    distinct_repos = sorted({json.loads(row["eval_meta"])["repo"] for row in instances})
 
     log("=== Preflight ===")
     log(f"  Agent Lightning: {config.agentlightning.agl_base_url}")
@@ -240,20 +238,6 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--agl-key", default=os.environ.get("AGL_KEY", ""))
     parser.add_argument("--run-name", default=os.environ.get("AGL_RUN_NAME"))
     return parser.parse_known_args()
-
-
-def main() -> None:
-    args, config_overrides = parse_args()
-    run_name = args.run_name or "run"
-    experiment = resolve_experiment(args.config, config_overrides)
-    agent_config_json = build_agent_config(experiment)
-    config = build_config(
-        config_path=experiment,
-        agl_base_url=args.agl_base_url,
-        agl_key=args.agl_key,
-        run_name=run_name,
-    )
-    train(config, agent_config_json=agent_config_json, run_name=run_name)
 
 
 if __name__ == "__main__":

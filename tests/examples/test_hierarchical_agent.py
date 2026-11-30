@@ -1,7 +1,5 @@
-import http.client
 import json
 import subprocess
-import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,18 +32,26 @@ from tests.examples.conftest import LocalTestSandbox
 TRAINING_YAML = Path(__file__).resolve().parents[2] / "examples/swe_smith/training.yaml"
 
 
-def reply(text=None, tool=None, arguments=None, *, finish=None, **fields):
-    calls = (
-        []
-        if tool is None
-        else [
+def reply(text=None, tool=None, arguments=None, *, calls=None, finish=None, **fields):
+    if calls is not None:
+        tool_calls = [
+            {
+                "id": f"call-{idx}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+            for idx, (name, args) in enumerate(calls, start=1)
+        ]
+    elif tool is not None:
+        tool_calls = [
             {
                 "id": "call-1",
                 "type": "function",
                 "function": {"name": tool, "arguments": json.dumps(arguments or {})},
             }
         ]
-    )
+    else:
+        tool_calls = []
     return ChatCompletion.model_validate(
         {
             "id": "offline",
@@ -55,8 +61,8 @@ def reply(text=None, tool=None, arguments=None, *, finish=None, **fields):
             "choices": [
                 {
                     "index": 0,
-                    "finish_reason": finish or ("tool_calls" if calls else "stop"),
-                    "message": {"role": "assistant", "content": text, "tool_calls": calls, **fields},
+                    "finish_reason": finish or ("tool_calls" if tool_calls else "stop"),
+                    "message": {"role": "assistant", "content": text, "tool_calls": tool_calls, **fields},
                 }
             ],
             "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
@@ -87,6 +93,13 @@ def config():
     agent_cfg = base_agent_settings_dict()
     agent_cfg["orchestrator"]["model"] = "trainable"
     agent_cfg["orchestrator"]["max_turns"] = 100
+    agent_cfg["reward"].update(
+        len_pen_t0=80,
+        len_pen_lambda=0.1,
+        prompt_pen_soft_start=50_000,
+        prompt_pen_hard_cap=64_000,
+        prompt_pen_max=0.1,
+    )
     agent_cfg["subagent"]["base_url"] = "https://workers.invalid/v1"
     agent_cfg["subagent"]["model"] = "worker"
     agent_cfg["oracle"]["models"] = []
@@ -96,7 +109,7 @@ def config():
         "AGL_ROLLOUT_MODE": "train",
         "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
         "AGL_KEY": "gateway-only",
-        "OPENROUTER_API_KEY": "worker-only",
+        "SUBAGENT_API_KEY": "worker-only",
     }
     with patch.dict("os.environ", settings, clear=True):
         return load_config()
@@ -199,7 +212,7 @@ def test_sequential_assignments_share_files_but_not_histories(config, sandbox):
     assert router.select.call_count == 3
     assert isinstance(result.orchestrator, AgentRunResult)
     assert not hasattr(result.orchestrator, "assignment")
-    assert not hasattr(result.orchestrator, "patch_before")
+    assert not hasattr(result.orchestrator, "step_patch")
     assert [r.model for r in result.assignments] == ["small", "large", "small"]
     assert [r.agent_name for r in result.assignments] == ["fix_1", "verify_2", "fix_3"]
     assert [r.usage.total_tokens for r in result.assignments] == [240, 240, 120]
@@ -216,6 +229,10 @@ def test_sequential_assignments_share_files_but_not_histories(config, sandbox):
     assert "Created module.py" in root.requests[1]["messages"][-1]["content"]
     assert "shared" in result.assignments[1].messages[-2]["content"]
     assert {t["function"]["name"] for t in root.requests[0]["tools"]} == {"assign_task"}
+    assert root.requests[0]["parallel_tool_calls"] is False
+    assert worker.requests[0]["parallel_tool_calls"] is True
+    assert {t["function"]["name"] for t in worker.requests[0]["tools"]} == {"read_file", "edit_file", "bash"}
+    assert {t["function"]["name"] for t in worker.requests[2]["tools"]} == {"read_file", "bash"}
 
 
 def test_invalid_tools_and_arguments_are_feedback_not_execution(config, sandbox):
@@ -308,7 +325,9 @@ def test_api_failure_keeps_command_evidence_and_tokens(config, sandbox):
     result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
     assert result.status == "failed"
     assert result.usage.total_tokens == 120
-    assert "partial" in result.summary
+    assert result.summary == "Stopped: offline."
+    assert "partial" in result.messages[-1]["content"]
+    assert result.messages[-1]["role"] == "tool"
     assert (Path(sandbox.root) / "partial.py").read_text() == "partial"
 
 
@@ -321,28 +340,51 @@ def test_router_programming_error_is_not_hidden(config, sandbox):
 
 def test_gateway_pause_waits_without_consuming_a_step(config, sandbox):
     request = httpx.Request("POST", "https://gateway.invalid")
-    paused = RateLimitError("gateway paused", response=httpx.Response(429, request=request), body=None)
+    paused = RateLimitError(
+        "rate limited",
+        response=httpx.Response(429, headers={"X-Agl-Paused": "true", "Retry-After": "2"}, request=request),
+        body=None,
+    )
     client = Client([paused, reply("Done", reasoning_content="provider reasoning")])
-    with patch("examples.swe_smith.hierarchical.agents.time.sleep"):
+    with patch("examples.swe_smith.hierarchical.agents.time.sleep") as sleep:
         result = Orchestrator(config, client, Client([]), sandbox).run("Issue").orchestrator
+    sleep.assert_called_once_with(2.0)
     assert result.steps_taken == 1
     assert result.usage.total_tokens == 120
     assert result.messages[-1]["reasoning_content"] == "provider reasoning"
+
+    unpaused_429 = RateLimitError("upstream 429", response=httpx.Response(429, request=request), body=None)
+    failed = Orchestrator(config, Client([unpaused_429]), Client([]), sandbox).run("Issue").orchestrator
+    assert failed.status == "failed"
 
 
 @pytest.mark.parametrize(
     ("error", "attempts"),
     [
-        (urllib.error.HTTPError("https://events.invalid", 401, "Unauthorized", {}, None), 1),
-        (urllib.error.URLError("offline"), 4),
-        (http.client.RemoteDisconnected("connection closed"), 4),
-        (ConnectionResetError("connection reset"), 4),
+        (
+            httpx.HTTPStatusError(
+                "Unauthorized",
+                request=httpx.Request("POST", "https://events.invalid"),
+                response=httpx.Response(401, request=httpx.Request("POST", "https://events.invalid")),
+            ),
+            1,
+        ),
+        (
+            httpx.HTTPStatusError(
+                "Too Many Requests",
+                request=httpx.Request("POST", "https://events.invalid"),
+                response=httpx.Response(429, request=httpx.Request("POST", "https://events.invalid")),
+            ),
+            4,
+        ),
+        (httpx.ConnectError("offline"), 4),
+        (httpx.RemoteProtocolError("connection closed"), 4),
     ],
 )
 def test_reward_retries_are_finite(error, attempts):
     with (
         patch.dict("os.environ", {"AGL_EVENT_URL": "https://events.invalid"}),
-        patch.object(run.urllib.request, "urlopen", side_effect=error) as send,
+        patch.object(run.httpx, "post", side_effect=error) as send,
         patch.object(run.time, "sleep"),
     ):
         assert run.post_event("reward", {"value": 0}, retry=True) is False
@@ -410,11 +452,13 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
             assert evidence["assignment"] == task_prompt
             assert "Modify source only" in evidence["worker_instructions"]
             assert "calc.py" in evidence["command_observations"]
+            assert "patch_before" not in evidence
+            assert "patch_after" not in evidence
             if fixes_bug:
-                assert "helper.py" in evidence["patch_after"]
+                assert "helper.py" in evidence["step_patch"]
+                assert "+    return a + b" in evidence["step_patch"]
             else:
-                assert evidence["patch_after"] == ""
-            assert evidence["patch_before"] == ""
+                assert evidence["step_patch"] == ""
         return httpx.Response(200, json=replies[request.url.host].pop(0).model_dump(mode="json"))
 
     def make_client(**kwargs):
@@ -510,9 +554,11 @@ def test_episode_outcome_distinguishes_patch_read_failure_and_undelivered_reward
     assert saved["reward_published"] is False
 
 
-def test_main_resolves_auto_checkpoint_under_run_dir(sandbox, config, tmp_path, rollout_result):
+def test_main_resolves_default_checkpoint_under_run_dir_without_mutating_config(
+    sandbox, config, tmp_path, rollout_result
+):
     config.oracle.models = ["test/small", "test/large"]
-    config.oracle.checkpoint = "auto"
+    config.oracle.checkpoint = None
     config.oracle.feedback = "episode"
     replies = {
         "gateway.invalid": [
@@ -532,6 +578,7 @@ def test_main_resolves_auto_checkpoint_under_run_dir(sandbox, config, tmp_path, 
         run.main(sandbox=sandbox)
 
     checkpoint = tmp_path / "run/oracle/linucb.pkl"
+    assert config.oracle.checkpoint is None
     assert checkpoint.is_file()
     assert LinUCB.load(checkpoint).n_update == 1
     assert json.loads(rollout_result.read_text())["oracle"]["checkpoint"] == str(checkpoint)
@@ -594,10 +641,14 @@ def test_main_publishes_and_saves_even_when_judge_or_feedback_raises(
     assert saved["reward_published"] is True
 
 
-@pytest.mark.parametrize("host, expected_key", [("openrouter.ai", "router"), ("polza.ai", "polza")])
-def test_env_config_keeps_worker_credentials_separate_and_uses_explicit_mode(host, expected_key):
+@pytest.mark.parametrize(
+    ("api_key_env", "expected_key"),
+    [("OPENROUTER_API_KEY", "router"), ("POLZA_API_KEY", "polza"), ("CUSTOM_LLM_API_KEY", "custom")],
+)
+def test_env_config_keeps_worker_credentials_separate_and_uses_explicit_mode(api_key_env, expected_key):
     agent_cfg = base_agent_settings_dict()
-    agent_cfg["subagent"]["base_url"] = f"https://{host}/api/v1"
+    agent_cfg["subagent"]["base_url"] = "https://api.example.invalid/v1"
+    agent_cfg["subagent"]["api_key_env"] = api_key_env
     agent_cfg["subagent"]["reasoning"] = {"effort": "low"}
     agent_cfg["oracle"]["models"] = ["test/small", "test/large"]
     agent_cfg["oracle"]["learn"] = False
@@ -610,6 +661,7 @@ def test_env_config_keeps_worker_credentials_separate_and_uses_explicit_mode(hos
             "AGL_KEY": "gateway",
             "OPENROUTER_API_KEY": "router",
             "POLZA_API_KEY": "polza",
+            "CUSTOM_LLM_API_KEY": "custom",
         },
         clear=True,
     ):
@@ -623,14 +675,73 @@ def test_env_config_keeps_worker_credentials_separate_and_uses_explicit_mode(hos
     assert config.mode == "val"
 
 
-def test_polza_endpoint_requires_polza_key():
+def test_configured_subagent_key_env_and_agl_key_are_required():
     agent_cfg = base_agent_settings_dict()
-    agent_cfg["subagent"]["base_url"] = "https://polza.ai/api/v1"
-    env = {
-        "ARBAS_AGENT_CONFIG": AgentSettings.model_validate(agent_cfg).model_dump_json(),
-        "OPENROUTER_API_KEY": "router",
+    encoded = AgentSettings.model_validate(agent_cfg).model_dump_json()
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "ARBAS_AGENT_CONFIG": encoded,
+                "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
+                "AGL_KEY": "gateway",
+                "OPENROUTER_API_KEY": "router",
+            },
+            clear=True,
+        ),
+        pytest.raises(ValueError, match="Set POLZA_API_KEY"),
+    ):
+        load_config()
+
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "ARBAS_AGENT_CONFIG": encoded,
+                "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
+                "OPENAI_API_KEY": "legacy-ignored",
+                "POLZA_API_KEY": "polza",
+            },
+            clear=True,
+        ),
+        pytest.raises(ValueError, match="Set AGL_KEY"),
+    ):
+        load_config()
+
+    shared_env = {
+        "ARBAS_AGENT_CONFIG": encoded,
+        "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
+        "AGL_KEY": "gateway",
+        "POLZA_API_KEY": "polza-subagent",
     }
-    with patch.dict("os.environ", env, clear=True), pytest.raises(ValueError, match="Set POLZA_API_KEY"):
+    with patch.dict("os.environ", shared_env, clear=True):
+        shared_cfg = load_config()
+    assert run.judge_connection(shared_cfg) == ("https://polza.ai/api/v1", "polza-subagent")
+
+    separate_judge = base_agent_settings_dict()
+    separate_judge["judge"]["base_url"] = "https://separate-judge.invalid/v1"
+    separate_encoded = AgentSettings.model_validate(separate_judge).model_dump_json()
+    with patch.dict("os.environ", {**shared_env, "ARBAS_AGENT_CONFIG": separate_encoded}, clear=True):
+        separate_cfg = load_config()
+    with pytest.raises(ValueError, match=r"Set JUDGE_API_KEY for the separate judge\.base_url"):
+        run.judge_connection(separate_cfg)
+
+    legacy_host_cfg = base_agent_settings_dict()
+    legacy_host_cfg["subagent"].pop("api_key_env", None)
+    legacy_host_cfg["subagent"]["base_url"] = "https://openrouter.ai/api/v1"
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "ARBAS_AGENT_CONFIG": AgentSettings.model_validate(legacy_host_cfg).model_dump_json(),
+                "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
+                "AGL_KEY": "gateway",
+                "OPENROUTER_API_KEY": "router-fallback",
+            },
+            clear=True,
+        ),
+        pytest.raises(ValueError, match="Set SUBAGENT_API_KEY"),
+    ):
         load_config()
 
 
@@ -645,7 +756,11 @@ def test_build_agent_config_resolves_interpolations_and_overrides():
     parsed = AgentSettings.model_validate_json(encoded)
     assert parsed.orchestrator.temperature == 0.42
     assert parsed.orchestrator.max_turns == 10
-    assert parsed.oracle.checkpoint == "auto"
+    assert parsed.oracle.checkpoint is None
+    assert parsed.subagent.api_key_env == "POLZA_API_KEY"
+
+    with pytest.raises(ValidationError, match="file path or null"):
+        build_agent_config(TRAINING_YAML, config_overrides=["agents.oracle.checkpoint=auto"])
 
 
 @pytest.mark.parametrize(
@@ -671,7 +786,7 @@ def test_missing_agent_setting_fails_without_fallback(section, field):
 
 def test_sandbox_resource_limits_validate_and_normalize():
     agent_cfg = base_agent_settings_dict()
-    agent_cfg["sandbox"]["memory"] = "6Gi"
+    agent_cfg["sandbox"]["memory"] = " 6G "
     parsed = AgentSettings.model_validate(agent_cfg)
     assert parsed.sandbox.memory == "6g"
 
@@ -679,6 +794,7 @@ def test_sandbox_resource_limits_validate_and_normalize():
         {"max_workers": 0},
         {"cpus": 0},
         {"memory": "0g"},
+        {"memory": "6Gi"},
         {"memory": "invalid"},
     ):
         broken = base_agent_settings_dict()
@@ -709,12 +825,18 @@ def test_training_reward_uses_yaml_penalty_settings(config):
         steps_taken=90,
         usage=TokenUsage(max_prompt_tokens=57000),
     )
-    solved = Evaluation(1.0, True, "", False, 1.0)
-    unsolved = Evaluation(0.0, False, "", False)
+    solved = Evaluation(resolved=True, reason="", timed_out=False, partial_reward=1.0)
+    unsolved = Evaluation(resolved=False, reason="", timed_out=False)
     assert run.training_reward(solved, result, config) == pytest.approx(0.9)
     assert run.training_reward(unsolved, result, config) == 0.0
     config.mode = "val"
     assert run.training_reward(solved, result, config) == 1.0
+
+    bad_reward = base_agent_settings_dict()
+    bad_reward["reward"]["prompt_pen_soft_start"] = 20000
+    bad_reward["reward"]["prompt_pen_hard_cap"] = 20000
+    with pytest.raises(ValidationError, match="prompt_pen_hard_cap"):
+        AgentSettings.model_validate(bad_reward)
 
 
 @pytest.mark.parametrize(
@@ -735,8 +857,7 @@ def test_partial_reward_requires_completed_tests_without_regressions(
         [f"PASSED {node}" for node in fail_to_pass[:3]]
         + [f"{failure} {fail_to_pass[3]}", f"{regression} {pass_to_pass}"]
     )
-    # First run_bash probes for xdist, the second is the pytest run whose output is graded.
-    with patch.object(sandbox, "run_bash", side_effect=[("", 1), (output, exit_code)]):
+    with patch.object(sandbox, "run_bash", side_effect=[(output, exit_code)]):
         evaluation = sandbox.evaluate({"FAIL_TO_PASS": fail_to_pass, "PASS_TO_PASS": [pass_to_pass]}, 20)
 
     result = AgentRunResult(agent_name="orchestrator", model="model")
@@ -840,6 +961,24 @@ def test_oracle_rejects_checkpoint_from_another_model_pool(config, tmp_path):
         ModelRouter(config)
 
 
+def test_oracle_resumes_from_saved_checkpoint(config, tmp_path):
+    checkpoint = tmp_path / "linucb.pkl"
+    selector = LinUCB(["test/small", "test/large"])
+    selector.update(np.ones(64) / 8.0, "test/small", 0.5)
+    selector.save(checkpoint)
+
+    config.oracle.models = ["test/small", "test/large"]
+    config.oracle.checkpoint = str(checkpoint)
+    router = ModelRouter(config)
+    spec = AgentSpec(name="fix_1", profile="fix", system_prompt="Fix")
+    settings = router.select("Issue", spec, TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
+    router.feedback([1.0], [AssignmentResult(agent_name="fix_1", model=settings.model, usage=TokenUsage())])
+    report = json.loads(json.dumps(router.report()))
+    assert report["selector"]["n_select"] == 1
+    assert report["selector"]["n_update"] == 2
+    assert LinUCB.load(checkpoint).n_update == 2
+
+
 @pytest.fixture
 def assignment_result():
     return AssignmentResult(
@@ -851,8 +990,8 @@ def assignment_result():
         summary="Found subtraction instead of addition",
         status="completed",
         messages=[{"role": "tool", "content": "Command: cat calc.py\ndef add(a,b): return a-b"}],
-        patch_before="before assignment",
-        patch_after="after assignment",
+        step_patch="diff --git a/calc.py b/calc.py\n-    return a - b\n+    return a + b\n",
+        step_diff_stat="calc.py | 2 +-",
     )
 
 
@@ -868,11 +1007,18 @@ def test_semantic_judge_gets_evidence_without_worker_model_or_identity(config, a
     evidence = json.loads(request["messages"][1]["content"])
     assert evidence["assignment"] == "Find the arithmetic bug"
     assert "cat calc.py" in evidence["command_observations"]
-    assert evidence["patch_before"] == "before assignment"
-    assert evidence["patch_after"] == "after assignment"
+    assert evidence["step_patch"] == assignment_result.step_patch
+    assert "patch_before" not in evidence
+    assert "patch_after" not in evidence
     assert "worker_identity" not in request["messages"][1]["content"]
     assert "worker_model_identity" not in request["messages"][1]["content"]
     assert assignment_result.messages == [{"role": "tool", "content": "Command: cat calc.py\ndef add(a,b): return a-b"}]
+
+    assignment_result.step_patch = None
+    client_missing = Client([reply('{"score":0.5,"reason":"Patch capture unavailable"}')])
+    run.evaluate_assignment(client_missing, "Fix addition", assignment_result, config)
+    missing_evidence = json.loads(client_missing.requests[0]["messages"][1]["content"])
+    assert missing_evidence["step_patch"] is None
 
 
 @pytest.mark.parametrize(
@@ -892,13 +1038,30 @@ def test_invalid_judge_result_is_missing_feedback_not_zero(config, assignment_re
     assert judgment.error
 
 
-def test_judge_receives_full_saved_observation(config, assignment_result):
-    observation = "BEGIN " + "x" * 20000 + " END"
-    assignment_result.messages[0]["content"] = observation
+def test_judge_truncates_overlong_observations_and_patch_without_mutating_episode(config, assignment_result):
+    obs_first = "BEGIN " + "x" * 3000
+    obs_middle = [f"OBS_{i} " + "y" * 2000 for i in range(6)]
+    obs_last = "z" * 3000 + " END"
+    saved_messages = [{"role": "tool", "content": item} for item in (obs_first, *obs_middle, obs_last)]
+    saved_patch = "DIFF_START\n" + "+added_line\n" * 1000 + "DIFF_END"
+    assignment_result.messages = [dict(m) for m in saved_messages]
+    assignment_result.step_patch = saved_patch
+
     client = Client([reply('{"score":0.3,"reason":"Evidence received"}')])
     run.evaluate_assignment(client, "Fix addition", assignment_result, config)
     evidence = json.loads(client.requests[0]["messages"][1]["content"])
-    assert evidence["command_observations"] == observation
+
+    assert evidence["command_observations"].startswith("BEGIN ")
+    assert evidence["command_observations"].endswith(" END")
+    assert evidence["command_observations"].count("truncated:") == 1
+    assert "[command_observations truncated:" in evidence["command_observations"]
+    assert len(evidence["command_observations"]) <= 8000
+    assert evidence["step_patch"].startswith("DIFF_START\n")
+    assert evidence["step_patch"].endswith("DIFF_END")
+    assert "[step_patch truncated:" in evidence["step_patch"]
+    assert len(evidence["step_patch"]) <= 8000
+    assert assignment_result.messages == saved_messages
+    assert assignment_result.step_patch == saved_patch
 
 
 def test_oracle_skips_failed_judgments_but_updates_for_valid_zero(config, tmp_path):
@@ -922,7 +1085,7 @@ def test_oracle_skips_failed_judgments_but_updates_for_valid_zero(config, tmp_pa
     assert router.report()["score_source"] == "semantic_judge"
 
 
-def test_assignment_patches_are_captured_before_later_workers_change_source(task, config, tmp_path, sandbox):
+def test_assignment_patches_are_captured_incrementally_across_all_roles(task, config, tmp_path, sandbox):
     config.oracle.models = ["test/small"]
     config.oracle.checkpoint = str(tmp_path / "router.pkl")
     sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
@@ -930,23 +1093,184 @@ def test_assignment_patches_are_captured_before_later_workers_change_source(task
         [
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "First change"}),
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Correct the change"}),
+            reply(tool="assign_task", arguments={"profile": "research", "prompt": "Write note via bash"}),
+            reply(tool="assign_task", arguments={"profile": "verify", "prompt": "Read calc without edits"}),
             reply("Done"),
         ]
     )
     worker = Client(
         [
-            reply(tool="bash", arguments={"command": "sed -i.bak 's/a - b/a * b/' calc.py && rm calc.py.bak"}),
+            reply(
+                tool="edit_file",
+                arguments={"path": "calc.py", "old_str": "return a - b", "new_str": "return a * b"},
+            ),
             reply("First change"),
-            reply(tool="bash", arguments={"command": r"sed -i.bak 's/a \* b/a + b/' calc.py && rm calc.py.bak"}),
+            reply(
+                tool="edit_file",
+                arguments={"path": "calc.py", "old_str": "return a * b", "new_str": "return a + b"},
+            ),
             reply("Corrected"),
+            reply(tool="bash", arguments={"command": "printf note > notes.txt"}),
+            reply("Wrote note"),
+            reply(tool="read_file", arguments={"path": "calc.py", "start_line": 1, "end_line": 10}),
+            reply("Verified"),
         ]
     )
-    results = Orchestrator(config, root, worker, sandbox, ModelRouter(config)).run("Fix addition").assignments
-    assert results[0].patch_before == ""
-    assert "+    return a * b" in results[0].patch_after
-    assert "+    return a + b" not in results[0].patch_after
-    assert results[1].patch_before == results[0].patch_after
-    assert "+    return a + b" in results[1].patch_after
+    swarm = Orchestrator(config, root, worker, sandbox, ModelRouter(config)).run("Fix addition")
+    results = swarm.assignments
+
+    assert "-    return a - b" in results[0].step_patch
+    assert "+    return a * b" in results[0].step_patch
+    assert "+    return a + b" not in results[0].step_patch
+    assert "calc.py" in results[0].step_diff_stat
+
+    assert "-    return a * b" in results[1].step_patch
+    assert "+    return a + b" in results[1].step_patch
+    assert "return a - b" not in results[1].step_patch
+
+    assert "+++ b/notes.txt" in results[2].step_patch
+    assert "calc.py" not in results[2].step_patch
+
+    assert results[3].step_patch == ""
+    assert results[3].step_diff_stat == ""
+
+    first_worker_payload = json.loads(worker.requests[0]["messages"][1]["content"])
+    second_worker_payload = json.loads(worker.requests[2]["messages"][1]["content"])
+    assert first_worker_payload["workspace_files"] == []
+    assert second_worker_payload["workspace_files"] == ["M\tcalc.py"]
+
+    first_root_tool_reply = json.loads(root.requests[1]["messages"][-1]["content"])
+    assert "calc.py" in first_root_tool_reply["step_diff_stat"]
+    assert first_root_tool_reply["workspace_files"] == ["M\tcalc.py"]
+
+    final_patch = sandbox.capture_patch()
+    assert "-    return a - b" in final_patch
+    assert "+    return a + b" in final_patch
+    assert "+++ b/notes.txt" in final_patch
+
+
+def test_subagent_batches_up_to_four_reads_and_rejects_mixed_or_oversized_batches(task, config, sandbox):
+    sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
+    workdir = Path(sandbox.root)
+    for idx in range(1, 6):
+        (workdir / f"f{idx}.py").write_text(f"VAL_{idx} = {idx}\n")
+
+    client = Client(
+        [
+            reply(calls=[("read_file", {"path": f"f{idx}.py"}) for idx in range(1, 5)]),
+            reply(calls=[("read_file", {"path": f"f{idx}.py"}) for idx in range(1, 6)]),
+            reply(
+                calls=[
+                    ("read_file", {"path": "calc.py"}),
+                    ("edit_file", {"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"}),
+                ]
+            ),
+            reply(
+                calls=[
+                    ("read_file", {"path": "calc.py"}),
+                    ("bash", {"command": "touch forbidden_mixed"}),
+                ]
+            ),
+            reply(
+                tool="edit_file",
+                arguments={"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"},
+            ),
+            reply("Fixed calc.py after reading f1..f4"),
+        ]
+    )
+    worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
+    result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
+
+    assert result.status == "completed"
+    assert result.steps_taken == 6
+    assert result.tool_errors == {"multiple_calls": 3}
+    assert not (workdir / "forbidden_mixed").exists()
+    assert "return a + b" in (workdir / "calc.py").read_text()
+
+    tool_msgs = [m for m in result.messages if m["role"] == "tool"]
+    assert len(tool_msgs) == 4 + 5 + 2 + 2 + 1
+    assert [m["tool_call_id"] for m in tool_msgs[:4]] == ["call-1", "call-2", "call-3", "call-4"]
+    assert all(f"VAL_{idx}" in tool_msgs[idx - 1]["content"] for idx in range(1, 5))
+    assert all("Only read_file may be batched" in m["content"] for m in tool_msgs[4:13])
+
+
+def test_readonly_profiles_reject_edit_file_and_orchestrator_rejects_parallel_assign_task(config, sandbox):
+    workdir = Path(sandbox.root)
+    (workdir / "calc.py").write_text("x = 1\n")
+    for profile in ("research", "verify"):
+        client = Client(
+            [
+                reply(tool="edit_file", arguments={"path": "calc.py", "old_str": "x = 1", "new_str": "x = 2"}),
+                reply("Checked"),
+            ]
+        )
+        worker = SubAgent(
+            AgentSpec(name=f"{profile}_1", profile=profile, system_prompt="Role"), client, config, sandbox
+        )
+        res = worker.execute("Issue", TaskAssignment(agent_name=f"{profile}_1", prompt="Check"), config.subagent)
+        assert res.tool_errors == {"unknown_tool": 1}
+        assert (workdir / "calc.py").read_text() == "x = 1\n"
+
+    root = Client(
+        [
+            reply(
+                calls=[
+                    ("assign_task", {"profile": "research", "prompt": "First"}),
+                    ("assign_task", {"profile": "verify", "prompt": "Second"}),
+                ]
+            ),
+            reply("Done"),
+        ]
+    )
+    swarm = Orchestrator(config, root, Client([]), sandbox).run("Issue")
+    assert swarm.assignments == []
+    assert swarm.orchestrator.tool_errors == {"multiple_calls": 1}
+    tool_replies = [m for m in swarm.orchestrator.messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_replies] == ["call-1", "call-2"]
+
+
+def test_step_patch_is_none_when_tree_snapshot_fails_and_recovers_afterward(task, config, sandbox):
+    sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
+    real_snapshot = sandbox.snapshot_tree
+    calls = 0
+
+    def flaky_snapshot():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("transient git failure")
+        return real_snapshot()
+
+    root = Client(
+        [
+            reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Step 1"}),
+            reply(tool="assign_task", arguments={"profile": "research", "prompt": "Step 2"}),
+            reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Step 3"}),
+            reply("Done"),
+        ]
+    )
+    worker = Client(
+        [
+            reply(
+                tool="edit_file", arguments={"path": "calc.py", "old_str": "return a - b", "new_str": "return a * b"}
+            ),
+            reply("Edited 1"),
+            reply("Read only"),
+            reply(
+                tool="edit_file", arguments={"path": "calc.py", "old_str": "return a * b", "new_str": "return a + b"}
+            ),
+            reply("Edited 3"),
+        ]
+    )
+    with patch.object(sandbox, "snapshot_tree", side_effect=flaky_snapshot):
+        results = Orchestrator(config, root, worker, sandbox).run("Fix").assignments
+
+    assert results[0].step_patch is None
+    assert results[0].step_diff_stat is None
+    assert results[1].step_patch is None
+    assert results[1].step_diff_stat is None
+    assert "-    return a * b" in results[2].step_patch
+    assert "+    return a + b" in results[2].step_patch
 
 
 def test_training_parser_follows_effective_model(tmp_path):
@@ -1010,14 +1334,16 @@ def test_training_config_settings(tmp_path):
     assert config.agentlightning.trace_aggregator.trajectory_max_response_length == config.data.max_response_length
     assert "agents" not in config
     assert "experiment" not in config
-    with pytest.raises(ValueError, match=r"rollout\.name=vllm"):
-        build_config(config_overrides=["actor_rollout_ref.rollout.name=sglang"])
-    with pytest.raises(ValueError, match="gdn_prefill_backend=triton"):
-        build_config(config_overrides=["actor_rollout_ref.rollout.engine_kwargs.vllm.gdn_prefill_backend=flashinfer"])
-    with pytest.raises(ValueError, match="local Ray"):
-        build_config(config_overrides=["ray_kwargs.ray_init.address=auto"])
-    with pytest.raises(ValueError, match="MAX_JOBS must be 1 or 2"):
-        build_config(config_overrides=["ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS=47"])
+    assert config.trainer.experiment_name.endswith("_fsdp")
+
+    overridden = build_config(
+        config_overrides=[
+            "actor_rollout_ref.actor.strategy=fsdp2",
+            "ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS=8",
+        ]
+    )
+    assert overridden.trainer.experiment_name.endswith("_fsdp2")
+    assert overridden.ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS == "8"
 
 
 def test_prepare_ray_preserves_worker_defaults(monkeypatch):

@@ -9,8 +9,6 @@ from pathlib import Path
 
 from examples.swe_smith.hierarchical.sandbox import _CMD_ENV, ContainerSandbox
 
-_SCRUBBED_SECRETS = {"AGL_KEY", "OPENROUTER_API_KEY", "POLZA_API_KEY", "JUDGE_API_KEY"}
-
 
 class LocalTestSandbox(ContainerSandbox):
     """Test-only ``ContainerSandbox`` subclass running git/pytest/bash in a local ``tmp_path`` directory."""
@@ -24,7 +22,7 @@ class LocalTestSandbox(ContainerSandbox):
         self._tests = b""
         self._configs = b""
         self._env = {
-            **{key: value for key, value in os.environ.items() if key not in _SCRUBBED_SECRETS},
+            **{key: value for key, value in os.environ.items() if key != "AGL_KEY" and not key.endswith("_API_KEY")},
             **_CMD_ENV,
         }
 

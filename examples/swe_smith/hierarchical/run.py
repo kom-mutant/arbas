@@ -7,8 +7,6 @@ import re
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -17,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from openai import APIError, OpenAI
 from pydantic import ValidationError
 
@@ -28,6 +27,141 @@ from .sandbox import ContainerSandbox, Evaluation, select_eval_nodes
 from .types import AgentRunResult, AssignmentResult, Judgment, SemanticScore, SwarmResult
 
 log = logging.getLogger(__name__)
+
+_EVENT_TIMEOUT_S = 15.0
+_EVENT_MAX_ATTEMPTS = 4
+_JUDGE_CONCURRENCY = 4
+_JUDGE_EVIDENCE_CHAR_CAP = 8000
+
+
+class RolloutWorker:
+    """Entrypoint that ``LocalReconciler`` instantiates for every rollout."""
+
+    def run(self) -> None:
+        main()
+
+
+def main(sandbox: ContainerSandbox | None = None) -> None:
+    """Run a host-side rollout against a container workspace."""
+    run_dir = Path(os.environ["AGL_RUN_DIR"]).resolve()
+    job_name = _rollout_job_name()
+    output_dir = run_dir / "rollouts" / job_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with _episode_log(output_dir / f"{job_name}.log"):
+        _run_episode(run_dir, job_name, output_dir, sandbox)
+
+
+def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: ContainerSandbox | None) -> None:
+    started = time.perf_counter()
+    started_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
+
+    problem = os.environ.get("AGL_TASK_INPUT", "").strip()
+    if not problem:
+        raise SystemExit("AGL_TASK_INPUT (problem statement) not set")
+    raw_eval_meta = os.environ.get("AGL_EVAL_META", "").strip()
+    if not raw_eval_meta:
+        raise SystemExit("AGL_EVAL_META not set")
+    eval_meta = json.loads(raw_eval_meta)
+    instance_id = eval_meta.get("instance_id", "")
+    if not instance_id:
+        raise SystemExit("AGL_EVAL_META missing instance_id")
+
+    config = load_config()
+    oracle_cfg = config.oracle
+    judge_address = judge_connection(config) if oracle_cfg.models and oracle_cfg.feedback == "semantic" else None
+    router = ModelRouter(config, run_dir=run_dir) if oracle_cfg.models else None
+    fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=config.sandbox.f2p_only)
+
+    swarm: SwarmResult | None = None
+    outcome = EpisodeOutcome(
+        run_id=os.environ.get("AGL_RUN_NAME"),
+        job_name=job_name,
+        instance_id=instance_id,
+        repo=eval_meta.get("repo", ""),
+        started_at=started_at,
+        mode=config.mode,
+    )
+    container: AbstractContextManager[ContainerSandbox] = (
+        nullcontext(sandbox)
+        if sandbox is not None
+        else ContainerSandbox(
+            os.environ["IMAGE_NAME"],
+            job_name,
+            run_dir=run_dir,
+            cpus=config.sandbox.cpus,
+            memory=config.sandbox.memory,
+            ttl_seconds=max(config.sandbox.eval_timeout + 3600, 7200),
+        )
+    )
+
+    try:
+        log.info("Episode start: instance=%s max_turns=%d", instance_id, config.orchestrator.max_turns)
+        with container as box:
+            box.setup(instance_id, fail_to_pass + pass_to_pass)
+            solve_started = time.perf_counter()
+            outcome.timings_s["setup"] = solve_started - started
+            swarm = _solve(problem, config, box, router)
+            outcome.timings_s["solve"] = time.perf_counter() - solve_started
+            outcome.submitted = swarm.orchestrator.status == "completed"
+            outcome.turns = swarm.orchestrator.steps_taken
+            outcome.max_prompt_tokens = swarm.orchestrator.usage.max_prompt_tokens
+
+            try:
+                outcome.patch = box.capture_patch()
+            except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+                outcome.patch_error = str(exc)
+                log.error("patch capture failed: %s", exc)
+
+            eval_started = time.perf_counter()
+            outcome.evaluation = box.evaluate(eval_meta, config.sandbox.eval_timeout, f2p_only=config.sandbox.f2p_only)
+            outcome.timings_s["evaluation"] = time.perf_counter() - eval_started
+
+        outcome.reward = training_reward(outcome.evaluation, swarm.orchestrator, config)
+
+        scores: list[float | None] = []
+        if judge_address is not None and swarm.assignments:
+            judge_started = time.perf_counter()
+            scores = judge_assignments(problem, swarm.assignments, config, judge_address)
+            outcome.timings_s["judge"] = time.perf_counter() - judge_started
+            outcome.judged_assignments = sum(score is not None for score in scores)
+            log.info(
+                "Judge stage: assignments=%d scored=%d wall_s=%.2f",
+                len(scores),
+                outcome.judged_assignments,
+                outcome.timings_s["judge"],
+            )
+        if router is not None:
+            if oracle_cfg.feedback == "episode":
+                scores = [float(outcome.evaluation.resolved)] * len(swarm.assignments)
+            router.feedback(scores, swarm.assignments)
+    finally:
+        outcome.timings_s["rollout_wall"] = time.perf_counter() - started
+        outcome.reward_published = publish_outcome(outcome)
+        log.info(
+            "done: mode=%s submitted=%s patch=%s patch_error=%s reward=%s published=%s turns=%d reason=%s",
+            outcome.mode,
+            outcome.submitted,
+            f"{len(outcome.patch)}B" if outcome.patch is not None else "error",
+            bool(outcome.patch_error),
+            f"{outcome.reward:.3f}" if outcome.reward is not None else "none",
+            outcome.reward_published,
+            outcome.turns,
+            outcome.evaluation.reason if outcome.evaluation is not None else "incomplete",
+        )
+        write_episode_file(output_dir, outcome, config, swarm, router)
+
+
+def _solve(problem: str, config: Config, box: ContainerSandbox, router: ModelRouter | None) -> SwarmResult:
+    timeout = config.sandbox.api_timeout
+    with (
+        OpenAI(
+            base_url=config.orchestrator_base_url, api_key=config.orchestrator_api_key, timeout=timeout, max_retries=3
+        ) as client,
+        OpenAI(
+            base_url=config.subagent.base_url, api_key=config.subagent_api_key, timeout=timeout, max_retries=3
+        ) as subagent_client,
+    ):
+        return Orchestrator(config, client, subagent_client, box, router=router).run(problem)
 
 
 @dataclass
@@ -59,7 +193,7 @@ class EpisodeOutcome:
             "job_name": self.job_name,
             "instance_id": self.instance_id,
             "reward": self.reward,
-            "raw_reward": ev.reward if ev is not None else None,
+            "raw_reward": float(ev.resolved) if ev is not None else None,
             "reward_computed": self.reward is not None,
             "reward_published": self.reward_published,
             "resolved": ev.resolved if ev is not None else False,
@@ -79,20 +213,24 @@ def post_event(event_type: str, data: dict[str, Any], retry: bool = False) -> bo
     if not event_url:
         log.warning("AGL_EVENT_URL not set; skip %s event", event_type)
         return False
-    body = json.dumps({"event_type": event_type, "data": data}).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if agl_key := os.environ.get("AGL_KEY") or os.environ.get("OPENAI_API_KEY"):
+    headers: dict[str, str] = {}
+    if agl_key := os.environ.get("AGL_KEY"):
         headers["Authorization"] = f"Bearer {agl_key}"
-    request = urllib.request.Request(event_url, data=body, headers=headers, method="POST")
-    attempts = 4 if retry else 1
+    attempts = _EVENT_MAX_ATTEMPTS if retry else 1
     for attempt in range(1, attempts + 1):
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                response.read()
+            response = httpx.post(
+                event_url,
+                json={"event_type": event_type, "data": data},
+                headers=headers,
+                timeout=_EVENT_TIMEOUT_S,
+            )
+            response.raise_for_status()
             return True
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
-            fatal_http = isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429
-            if fatal_http or attempt == attempts:
+        except httpx.HTTPError as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            rejected = status is not None and 400 <= status < 500 and status != 429
+            if rejected or attempt == attempts:
                 log.warning("failed to post %s event: %s", event_type, exc)
                 return False
             backoff = 2**attempt
@@ -102,8 +240,21 @@ def post_event(event_type: str, data: dict[str, Any], retry: bool = False) -> bo
 
 
 def judge_connection(config: Config) -> tuple[str, str]:
-    url = config.judge.base_url or config.subagent.base_url
-    return url, config.judge_api_key or config.subagent_api_key
+    if config.judge.base_url.strip():
+        if not config.judge_api_key:
+            raise ValueError("Set JUDGE_API_KEY for the separate judge.base_url endpoint.")
+        return config.judge.base_url, config.judge_api_key
+    return config.subagent.base_url, config.judge_api_key or config.subagent_api_key
+
+
+def _truncate_for_judge(text: str | None, label: str) -> str | None:
+    if text is None or len(text) <= _JUDGE_EVIDENCE_CHAR_CAP:
+        return text
+    marker = f"\n... [{label} truncated: original length {len(text)} chars] ...\n"
+    budget = _JUDGE_EVIDENCE_CHAR_CAP - len(marker)
+    head = budget // 2
+    tail = budget - head
+    return text[:head] + marker + text[-tail:]
 
 
 def evaluate_assignment(client: OpenAI, problem: str, result: AssignmentResult, config: Config) -> Judgment:
@@ -112,15 +263,15 @@ def evaluate_assignment(client: OpenAI, problem: str, result: AssignmentResult, 
     if result.assignment is None:
         judgment.error = "Missing task assignment metadata"
         return judgment
+    observations = "\n\n".join(m["content"] for m in result.messages if m["role"] == "tool")
     evidence = {
         "original_issue": problem,
         "assignment": result.assignment.prompt,
         "context": result.assignment.context,
         "worker_instructions": "\n".join(m["content"] for m in result.messages if m["role"] == "system"),
         "report": result.summary,
-        "command_observations": "\n\n".join(m["content"] for m in result.messages if m["role"] == "tool"),
-        "patch_before": result.patch_before or "",
-        "patch_after": result.patch_after or "",
+        "command_observations": _truncate_for_judge(observations, "command_observations"),
+        "step_patch": _truncate_for_judge(result.step_patch, "step_patch"),
         "status": result.status,
         "error": result.error,
     }
@@ -172,7 +323,7 @@ def judge_assignments(
     scores: list[float | None] = []
     with (
         OpenAI(base_url=judge_url, api_key=judge_key, timeout=config.sandbox.api_timeout, max_retries=3) as client,
-        ThreadPoolExecutor(max_workers=min(4, len(assignments))) as executor,
+        ThreadPoolExecutor(max_workers=min(_JUDGE_CONCURRENCY, len(assignments))) as executor,
     ):
         futures = [executor.submit(evaluate_assignment, client, problem, result, config) for result in assignments]
         for result, future in zip(assignments, futures, strict=True):
@@ -183,10 +334,11 @@ def judge_assignments(
 
 def training_reward(evaluation: Evaluation, result: AgentRunResult, config: Config) -> float:
     """Compute scalar RL reward: optional partial F2P credit, minus turn and prompt-bloat penalties on solved tasks."""
+    binary_reward = float(evaluation.resolved)
     if config.mode != "train":
-        return evaluation.reward
+        return binary_reward
     cfg = config.reward
-    reward = evaluation.partial_reward if cfg.partial_credit else evaluation.reward
+    reward = evaluation.partial_reward if cfg.partial_credit else binary_reward
     if not evaluation.resolved:
         return reward
 
@@ -229,7 +381,7 @@ def publish_outcome(outcome: EpisodeOutcome) -> bool:
         {
             **base,
             "value": outcome.reward,
-            "raw_value": outcome.evaluation.reward,
+            "raw_value": float(outcome.evaluation.resolved),
             "resolved": outcome.evaluation.resolved,
             "reason": outcome.evaluation.reason,
             "n_turns": outcome.turns,
@@ -294,136 +446,3 @@ def _rollout_job_name() -> str:
     if not re.fullmatch(r"[A-Za-z0-9._-]+", rollout_id) or not re.fullmatch(r"[A-Za-z0-9._-]+", attempt_id):
         raise ValueError("AGL_ROLLOUT_ID and AGL_ATTEMPT_ID are required and must be safe identifiers")
     return f"agl-rollout-{rollout_id}-{attempt_id}"
-
-
-def main(sandbox: ContainerSandbox | None = None) -> None:
-    """Run one rollout on the host; only shell commands and pytest execute inside the container."""
-    run_dir = Path(os.environ["AGL_RUN_DIR"]).resolve()
-    job_name = _rollout_job_name()
-    output_dir = run_dir / "rollouts" / job_name
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with _episode_log(output_dir / f"{job_name}.log"):
-        _run_episode(run_dir, job_name, output_dir, sandbox)
-
-
-def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: ContainerSandbox | None) -> None:
-    started = time.perf_counter()
-    started_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
-
-    problem = os.environ.get("AGL_TASK_INPUT", "").strip()
-    if not problem:
-        raise SystemExit("AGL_TASK_INPUT (problem statement) not set")
-    raw_eval_meta = os.environ.get("AGL_EVAL_META", "").strip()
-    if not raw_eval_meta:
-        raise SystemExit("AGL_EVAL_META not set")
-    eval_meta = json.loads(raw_eval_meta)
-    instance_id = eval_meta.get("instance_id", "")
-    if not instance_id:
-        raise SystemExit("AGL_EVAL_META missing instance_id")
-
-    config = load_config()
-    oracle_cfg = config.oracle
-    if oracle_cfg.checkpoint == "auto":
-        oracle_cfg.checkpoint = str(run_dir / "oracle" / "linucb.pkl")
-    judge_address = judge_connection(config) if oracle_cfg.models and oracle_cfg.feedback == "semantic" else None
-    router = ModelRouter(config) if oracle_cfg.models else None
-    fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=config.sandbox.f2p_only)
-
-    swarm: SwarmResult | None = None
-    outcome = EpisodeOutcome(
-        run_id=os.environ.get("AGL_RUN_NAME"),
-        job_name=job_name,
-        instance_id=instance_id,
-        repo=eval_meta.get("repo", ""),
-        started_at=started_at,
-        mode=config.mode,
-    )
-    container: AbstractContextManager[ContainerSandbox] = (
-        nullcontext(sandbox)
-        if sandbox is not None
-        else ContainerSandbox(
-            os.environ["IMAGE_NAME"],
-            job_name,
-            run_dir=run_dir,
-            cpus=config.sandbox.cpus,
-            memory=config.sandbox.memory,
-            ttl_seconds=max(config.sandbox.eval_timeout + 3600, 7200),
-        )
-    )
-
-    try:
-        log.info("SmithAgent start: instance=%s max_turns=%d", instance_id, config.orchestrator.max_turns)
-        with container as box:
-            box.setup(instance_id, fail_to_pass + pass_to_pass)
-            solve_started = time.perf_counter()
-            outcome.timings_s["setup"] = solve_started - started
-            with (
-                OpenAI(
-                    base_url=config.orchestrator_base_url,
-                    api_key=config.orchestrator_api_key,
-                    timeout=config.sandbox.api_timeout,
-                    max_retries=3,
-                ) as client,
-                OpenAI(
-                    base_url=config.subagent.base_url,
-                    api_key=config.subagent_api_key,
-                    timeout=config.sandbox.api_timeout,
-                    max_retries=3,
-                ) as subagent_client,
-            ):
-                swarm = Orchestrator(config, client, subagent_client, box, router=router).run(problem)
-            outcome.timings_s["solve"] = time.perf_counter() - solve_started
-            outcome.submitted = swarm.orchestrator.status == "completed"
-            outcome.turns = swarm.orchestrator.steps_taken
-            outcome.max_prompt_tokens = swarm.orchestrator.usage.max_prompt_tokens
-
-            try:
-                outcome.patch = box.capture_patch()
-            except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
-                outcome.patch_error = str(exc)
-                log.error("patch capture failed: %s", exc)
-
-            eval_started = time.perf_counter()
-            outcome.evaluation = box.evaluate(eval_meta, config.sandbox.eval_timeout, f2p_only=config.sandbox.f2p_only)
-            outcome.timings_s["evaluation"] = time.perf_counter() - eval_started
-
-        outcome.reward = training_reward(outcome.evaluation, swarm.orchestrator, config)
-
-        scores: list[float | None] = []
-        if judge_address is not None and swarm.assignments:
-            judge_started = time.perf_counter()
-            scores = judge_assignments(problem, swarm.assignments, config, judge_address)
-            outcome.timings_s["judge"] = time.perf_counter() - judge_started
-            outcome.judged_assignments = sum(score is not None for score in scores)
-            log.info(
-                "Judge stage: assignments=%d scored=%d wall_s=%.2f",
-                len(scores),
-                outcome.judged_assignments,
-                outcome.timings_s["judge"],
-            )
-        if router is not None:
-            if oracle_cfg.feedback == "episode":
-                scores = [outcome.evaluation.reward] * len(swarm.assignments)
-            router.feedback(scores, swarm.assignments)
-    finally:
-        outcome.timings_s["rollout_wall"] = time.perf_counter() - started
-        outcome.reward_published = publish_outcome(outcome)
-        log.info(
-            "done: mode=%s submitted=%s patch=%s patch_error=%s reward=%s published=%s turns=%d reason=%s",
-            outcome.mode,
-            outcome.submitted,
-            f"{len(outcome.patch)}B" if outcome.patch is not None else "error",
-            bool(outcome.patch_error),
-            f"{outcome.reward:.3f}" if outcome.reward is not None else "none",
-            outcome.reward_published,
-            outcome.turns,
-            outcome.evaluation.reason if outcome.evaluation is not None else "incomplete",
-        )
-        write_episode_file(output_dir, outcome, config, swarm, router)
-
-
-class RolloutWorker:
-    """Entrypoint that ``LocalReconciler`` instantiates for every rollout."""
-
-    def run(self) -> None:
-        main()

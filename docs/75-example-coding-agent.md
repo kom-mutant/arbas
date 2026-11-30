@@ -53,17 +53,14 @@ When using `run.sh`, set custom paths in the experiment YAML under `data.train_f
 
 ## Repository Image Preparation
 
-The controller can prepare the images automatically over SSH when `AGL_REMOTE_OUTPUT_DIR`
-is configured, as described in the example README. Alternatively, on Machine A prepare
-the images in the Docker daemon used by the Kubernetes nodes:
+The launcher prepares the selected SWE-smith base images on the machine that runs Docker.
+To prefetch those images manually, run the following on that machine:
 
 ```bash
-python examples/swe_smith/pull_images.py \
-    --dataset examples/swe_smith/train_dataset_mixed.jsonl \
-    --dataset examples/swe_smith/val_dataset_filtered.jsonl
+python -m examples.swe_smith.pull_images --config examples/swe_smith/training.yaml
 ```
 
-This command installs the OpenAI SDK, Pydantic, and NumPy into each required SWE-smith base image and creates the `:arbas` tags expected by `job-template-openai.yaml`. Run it again if the datasets introduce new repository images.
+Use the experiment YAML for your run. Add `--list` to see the selected image names without pulling them.
 
 ## Training
 

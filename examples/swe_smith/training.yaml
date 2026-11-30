@@ -13,15 +13,16 @@ data:
 agents:
   orchestrator:
     model: auto
-    max_turns: 24
+    max_turns: 12
     max_tokens: 4096
     temperature: ${actor_rollout_ref.rollout.temperature}
     reasoning: null
 
   subagent:
     base_url: https://polza.ai/api/v1
+    api_key_env: POLZA_API_KEY
     model: qwen/qwen3.5-9b
-    max_steps: 12
+    max_steps: 16
     max_tokens: 4096
     temperature: 0.7
     reasoning: null
@@ -30,12 +31,11 @@ agents:
     models:
       - google/gemma-4-26b-a4b-it
       - qwen/qwen3.5-9b
-      - mistralai/mistral-small-3.2-24b-instruct
     learn: true
     feedback: semantic
     cost_weight: 0.2
     cost_ref: 10000
-    checkpoint: auto
+    checkpoint: null
     seed: 0
 
   judge:
@@ -46,7 +46,7 @@ agents:
     reasoning: null
 
   sandbox:
-    max_workers: 8
+    max_workers: 4
     cpus: 1.0
     memory: 6g
     cmd_timeout: 120
@@ -57,7 +57,7 @@ agents:
     f2p_only: true
 
   reward:
-    len_pen_t0: 80
+    len_pen_t0: 0
     len_pen_lambda: 0.1
     prompt_pen_soft_start: 50000
     prompt_pen_hard_cap: 64000
@@ -78,7 +78,7 @@ actor_rollout_ref:
     name: vllm
     n: 4
     max_model_len: 32768
-    gpu_memory_utilization: 0.6
+    gpu_memory_utilization: 0.45
     enforce_eager: true
     temperature: 1.0
     val_kwargs:

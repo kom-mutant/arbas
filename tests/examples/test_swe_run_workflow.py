@@ -48,6 +48,7 @@ def _write_experiment(
     directory: Path, *, max_train_instances: int | None = 1, rollout_overrides: dict | None = None
 ) -> Path:
     cfg = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+    cfg["agents"]["sandbox"].update(max_workers=8, cpus=1.0, memory="6g")
     for split in ("train", "val"):
         dataset = CONFIG.parent / f"{split}.jsonl"
         (directory / dataset.name).write_bytes(dataset.read_bytes())
@@ -119,7 +120,7 @@ def test_settings_reach_agent_config_and_survive_arrow_serialization(tmp_path):
     source["agents"]["subagent"]["max_steps"] = 24
     source["agents"]["orchestrator"]["max_tokens"] = 3072
     source["agents"]["oracle"]["models"] = ["test/model-a", "test/model-b"]
-    source["agents"]["oracle"]["checkpoint"] = "auto"
+    source["agents"]["oracle"]["checkpoint"] = None
     source["agents"]["subagent"]["model"] = "literal {{ example }}"
     source["actor_rollout_ref"]["rollout"]["temperature"] = 0.55
     config_path = tmp_path / "experiment.yaml"
@@ -131,6 +132,7 @@ def test_settings_reach_agent_config_and_survive_arrow_serialization(tmp_path):
         {
             "ARBAS_AGENT_CONFIG": agent_config_json,
             "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
+            "AGL_KEY": "gateway-secret",
             "POLZA_API_KEY": "polza-secret",
         },
         clear=True,
@@ -142,7 +144,7 @@ def test_settings_reach_agent_config_and_survive_arrow_serialization(tmp_path):
     assert config.orchestrator.max_tokens == 3072
     assert config.orchestrator.temperature == 0.55
     assert config.oracle.models == ["test/model-a", "test/model-b"]
-    assert config.oracle.checkpoint == "auto"
+    assert config.oracle.checkpoint is None
     assert config.sandbox.f2p_only is True
     assert config.judge.reasoning is None
 
@@ -154,6 +156,9 @@ def test_settings_reach_agent_config_and_survive_arrow_serialization(tmp_path):
     restored = pa.Table.from_pylist(rows).to_pylist()
     assert restored[0]["arbas_agent_config"] == agent_config_json
     assert restored[0]["agl_run_name"] == "test-run"
+    assert "FAIL_TO_PASS" not in restored[0]
+    assert "PASS_TO_PASS" not in restored[0]
+    assert "repo" not in restored[0]
     eval_meta = json.loads(restored[0]["eval_meta"])
     assert eval_meta["instance_id"] == restored[0]["instance_id"]
     assert isinstance(eval_meta["FAIL_TO_PASS"], list)
@@ -224,7 +229,7 @@ def test_scratch_dir_respects_slurm_hierarchy(monkeypatch, tmp_path):
     assert launch._scratch_dir() == d_agl
 
 
-def test_run_sh_overrides_foreign_virtualenv_and_binds_hf_home_on_slurm(tmp_path):
+def test_run_sh_overrides_foreign_virtualenv_without_mutating_hf_home(tmp_path):
     real_root = CONFIG.parents[2]
     interpreter = shlex.quote(sys.executable)
     staged = _stage_run_sh(
@@ -256,7 +261,7 @@ def test_run_sh_overrides_foreign_virtualenv_and_binds_hf_home_on_slurm(tmp_path
         "VIRTUAL_ENV": str(foreign_bin.parent),
         "MOCK_PY_ENV": str(tmp_path / "env"),
         "SLURM_CACHE_DIR": "/scratch/cache/alice",
-        "HF_HOME": "/old/stale/path",
+        "HF_HOME": "/explicit/hf/home",
     }
     env.pop("ARBAS_MACHINE_FILE", None)
 
@@ -269,6 +274,18 @@ def test_run_sh_overrides_foreign_virtualenv_and_binds_hf_home_on_slurm(tmp_path
         timeout=10,
     )
     assert res.returncode == 0, res.stdout + res.stderr
+    assert (tmp_path / "env").read_text(encoding="utf-8").strip() == (f"{staged.resolve() / '.venv'}|/explicit/hf/home")
+
+    env_unset_hf = {k: v for k, v in env.items() if k != "HF_HOME"}
+    res_slurm = subprocess.run(
+        ["bash", "examples/swe_smith/run.sh", "train", "exp", "--config", "custom.yaml"],
+        cwd=staged,
+        env=env_unset_hf,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_slurm.returncode == 0, res_slurm.stdout + res_slurm.stderr
     assert (tmp_path / "env").read_text(encoding="utf-8").strip() == (
         f"{staged.resolve() / '.venv'}|/scratch/cache/alice/huggingface"
     )
@@ -456,7 +473,7 @@ def test_remote_train_launches_gateway_and_trainer_with_named_logs(
     )
     assert seen_tmpdir == seen_ray_tmpdir
     assert Path(seen_ipc_dir) == Path(seen_tmpdir) / "ipc"
-    assert Path(seen_tmpdir).resolve().parent == tmp_path.resolve()
+    assert not Path(seen_tmpdir).exists()
     assert Path(seen_tb_dir) == run_dir / "tensorboard"
     assert "Sandbox limits: per container cpus=1 memory=6g" in captured.out
     assert "run.sh worker" in captured.out
@@ -468,15 +485,25 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
     (runs_dir / "active.json").write_text('{"run_id":"another-run"}', encoding="utf-8")
+    previous_run = runs_dir / "previous-run"
+    previous_run.mkdir()
+    (runs_dir / "latest").symlink_to(previous_run.name)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ARBAS_MACHINE_FILE", raising=False)
+    monkeypatch.delenv("AGL_KEY", raising=False)
+    monkeypatch.delenv("POLZA_API_KEY", raising=False)
+    monkeypatch.delenv("SUBAGENT_API_KEY", raising=False)
     monkeypatch.delenv("AGL_SERVER_PORT", raising=False)
     monkeypatch.delenv("AGL_MAX_LOCAL_JOBS", raising=False)
     monkeypatch.setenv("AGL_OUTPUT_DIR", str(runs_dir))
     monkeypatch.setenv("AGL_TMPDIR", str(tmp_path))
 
     config = tmp_path / "smoke.yaml"
-    config.write_text(f"base: {CONFIG}\ndata:\n  max_train_instances: 1\n", encoding="utf-8")
+    config.write_text(
+        f"base: {CONFIG}\ndata:\n  max_train_instances: 1\n"
+        "agents:\n  sandbox:\n    max_workers: 8\n    cpus: 1.0\n    memory: 6g\n",
+        encoding="utf-8",
+    )
 
     events: list[str] = []
     calls: list[dict] = []
@@ -494,6 +521,31 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
 
     with (
         patch.object(launch, "_resolve_triton_cpath", return_value="/inc"),
+        patch.object(launch, "prepare_images", side_effect=fake_prepare),
+        pytest.raises(SystemExit, match="Set POLZA_API_KEY"),
+    ):
+        launch.main(["train", "missing-key", "--config", str(config)])
+    assert events == []
+
+    monkeypatch.setenv("POLZA_API_KEY", "polza-local-key")
+    separate_judge_cfg = tmp_path / "separate-judge.yaml"
+    separate_judge_cfg.write_text(
+        f"base: {CONFIG}\nagents:\n  judge:\n    base_url: https://judge.example.invalid/v1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    with (
+        patch.object(launch, "_resolve_triton_cpath", return_value="/inc"),
+        patch.object(launch, "prepare_images", side_effect=fake_prepare),
+        pytest.raises(SystemExit, match="Set JUDGE_API_KEY for the separate judge\\.base_url"),
+    ):
+        launch.main(["train", "missing-judge-key", "--config", str(separate_judge_cfg)])
+    assert events == []
+    assert (runs_dir / "latest").resolve() == previous_run
+    assert set(runs_dir.iterdir()) == {previous_run, runs_dir / "latest", runs_dir / "active.json"}
+
+    with (
+        patch.object(launch, "_resolve_triton_cpath", return_value="/inc"),
         patch.object(launch, "healthy", return_value=False),
         patch.object(launch, "prepare_images", side_effect=fake_prepare),
         patch.object(launch, "_warn_if_docker_limits_unsupported"),
@@ -503,6 +555,8 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
         assert launch.main(["train", "local-smoke", "--config", str(config)]) == 0
 
     assert events == ["prepare_images", "allocate_port"]
+    assert os.environ["AGL_KEY"] != "dummy"
+    assert len(os.environ["AGL_KEY"]) >= 32
     run_dir = (runs_dir / "latest").resolve()
     assert (runs_dir / "active.json").read_text(encoding="utf-8") == '{"run_id":"another-run"}'
     assert calls[0]["trainer_args"][:2] == ["-m", "examples.swe_smith.train_smith_agent"]
@@ -520,10 +574,26 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
         encoding="utf-8",
     )
     controller.chmod(0o755)
+    controller_log = run_dir / f"{run_dir.name}-controller.log"
+    wait_for_controller = """\
+import sys
+import time
+from pathlib import Path
+
+controller_log = Path(sys.argv[1])
+deadline = time.monotonic() + 5
+while not controller_log.read_text():
+    if time.monotonic() >= deadline:
+        raise SystemExit("controller did not write its startup log")
+    time.sleep(0.02)
+"""
+    trainer_args = (
+        ["-c", "import time; time.sleep(5)"] if controller_fails else ["-c", wait_for_controller, str(controller_log)]
+    )
     with patch.object(launch, "remove_run_containers") as cleanup:
         supervisor_args = {
             **calls[0],
-            "trainer_args": ["-c", f"import time; time.sleep({2 if controller_fails else 0.3})"],
+            "trainer_args": trainer_args,
             "server_cmd": None,
             "controller_cmd": [str(controller)],
         }
@@ -532,7 +602,7 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
                 launch._supervise_training(**supervisor_args)
         else:
             assert launch._supervise_training(**supervisor_args) == 0
-    assert (run_dir / f"{run_dir.name}-controller.log").read_text(encoding="utf-8").strip() == "controller-started"
+    assert controller_log.read_text(encoding="utf-8").strip() == "controller-started"
     cleanup.assert_called_once_with(run_dir)
 
 
@@ -859,6 +929,13 @@ def test_run_train_checks_triton_cpath_on_linux(tmp_path, monkeypatch):
     (inc / "Python.h").write_text("/* stub */\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ARBAS_MACHINE_FILE", raising=False)
+    monkeypatch.delenv("AGL_KEY", raising=False)
+    with pytest.raises(SystemExit, match="set AGL_KEY"):
+        launch.main(["train", "linux-exp", "--remote", "--config", str(cfg_path)])
+    with pytest.raises(SystemExit, match="set AGL_KEY"):
+        launch.run_worker()
+
+    monkeypatch.setenv("AGL_KEY", "remote-test-key")
     monkeypatch.setenv("AGL_OUTPUT_DIR", str(root))
     monkeypatch.setenv("AGL_TMPDIR", str(tmp_path))
     monkeypatch.setenv("AGL_SERVER_PORT", str(_free_port()))
@@ -883,7 +960,6 @@ def test_run_train_checks_triton_cpath_on_linux(tmp_path, monkeypatch):
 def test_long_scratch_creates_short_unix_socket_symlink_on_linux(tmp_path, monkeypatch):
     long_scratch = tmp_path / ("nested-scratch-dir-" * 4)
     long_scratch.mkdir(parents=True)
-    assert not launch._sockets_fit_unix_limit(long_scratch / "agl-tmp.12345678", long_scratch / "agl-tmp.12345678/ipc")
 
     runs = tmp_path / "runs"
     runs.mkdir()
@@ -891,6 +967,7 @@ def test_long_scratch_creates_short_unix_socket_symlink_on_linux(tmp_path, monke
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ARBAS_MACHINE_FILE", raising=False)
+    monkeypatch.setenv("AGL_KEY", "remote-test-key")
     monkeypatch.setenv("AGL_OUTPUT_DIR", str(runs))
     monkeypatch.setenv("AGL_TMPDIR", str(long_scratch))
     monkeypatch.setenv("AGL_SERVER_PORT", str(_free_port()))
@@ -900,11 +977,15 @@ def test_long_scratch_creates_short_unix_socket_symlink_on_linux(tmp_path, monke
 
     def supervise(**kwargs):
         env = kwargs["trainer_env"]
-        captured["trainer_env"] = env
-        captured["fits"] = launch._sockets_fit_unix_limit(
-            Path(env["RAY_TMPDIR"]), Path(env["VERL_WEIGHT_TRANSFER_IPC_DIR"])
-        )
-        captured["resolved_parent"] = Path(env["RAY_TMPDIR"]).resolve().parent
+        run_tmp = Path(env["RAY_TMPDIR"])
+        ipc_dir = Path(env["VERL_WEIGHT_TRANSFER_IPC_DIR"])
+        assert env["TMPDIR"] == str(run_tmp)
+        assert ipc_dir == run_tmp / "ipc"
+        assert run_tmp.is_symlink()
+        assert run_tmp.resolve().parent == long_scratch.resolve()
+        with socket.socket(socket.AF_UNIX) as ipc_socket:
+            ipc_socket.bind(str(ipc_dir / "test.sock"))
+        captured["alias_dir"] = run_tmp.parent
         return 0
 
     with (
@@ -914,13 +995,8 @@ def test_long_scratch_creates_short_unix_socket_symlink_on_linux(tmp_path, monke
     ):
         assert launch.main(["train", "long-tmp", "--remote", "--config", str(cfg_path)]) == 0
 
-    assert captured["fits"] is True
-    assert captured["trainer_env"]["TMPDIR"] == captured["trainer_env"]["RAY_TMPDIR"]
-    assert Path(captured["trainer_env"]["VERL_WEIGHT_TRANSFER_IPC_DIR"]) == (
-        Path(captured["trainer_env"]["RAY_TMPDIR"]) / "ipc"
-    )
-    assert captured["trainer_env"]["RAY_TMPDIR"].startswith("/tmp/agl.")
-    assert captured["resolved_parent"] == long_scratch.resolve()
+    assert not captured["alias_dir"].exists()
+    assert not list(long_scratch.iterdir())
 
 
 @pytest.mark.parametrize("var", ["AGL_SERVER_PORT", "AGL_SSH_REMOTE_PORT"])
@@ -947,6 +1023,7 @@ def test_load_profile_env_preserves_bash_semantics(tmp_path, monkeypatch):
         "AGL_KEY='literal$VAR' # inline comment\n"
         'EXPANDED="prefix_${VAR}_suffix"\n'
         'FALLBACK="${ARBAS_TEST_UNSET:-default_val}"\n'
+        'CACHE="${ARBAS_TEST_SCRATCH:-$HOME/cache}"\n'
         "CUDA_VISIBLE_DEVICES=0,1\n",
         encoding="utf-8",
     )
@@ -955,12 +1032,14 @@ def test_load_profile_env_preserves_bash_semantics(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(config_home))
     monkeypatch.delenv("ARBAS_MACHINE_FILE", raising=False)
     monkeypatch.delenv("ARBAS_TEST_UNSET", raising=False)
+    monkeypatch.delenv("ARBAS_TEST_SCRATCH", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
 
     launch._load_profile_env("bashy")
     assert os.environ["AGL_KEY"] == "literal$VAR"
     assert os.environ["EXPANDED"] == "prefix_outer_suffix"
     assert os.environ["FALLBACK"] == "default_val"
+    assert os.environ["CACHE"] == f"{config_home}/cache"
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "3"
 
     with pytest.raises(SystemExit, match="failed to load"):

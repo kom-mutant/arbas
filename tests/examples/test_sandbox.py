@@ -41,7 +41,7 @@ from tests.examples.conftest import LocalTestSandbox
 
 
 def test_render_observation_short_output_is_returned_whole():
-    assert render_observation(0, "hello\n", obs_cap=100) == "<returncode>0</returncode>\n<output>\nhello\n</output>"
+    assert render_observation(0, "hello\n", obs_cap=6) == "<returncode>0</returncode>\n<output>\nhello\n</output>"
 
 
 def test_render_observation_elides_the_middle_of_long_output():
@@ -201,14 +201,14 @@ def test_container_start_is_isolated_enforces_limits_and_attaches_reaper(fake_ru
 
 
 def test_container_resource_limits_validate_and_normalize(fake_run, fake_reaper, tmp_path):
-    with ContainerSandbox("swe/image:latest", "agl-rollout-custom", run_dir=tmp_path, cpus=1.5, memory="512Mi"):
+    with ContainerSandbox("swe/image:latest", "agl-rollout-custom", run_dir=tmp_path, cpus=1.5, memory="512m"):
         pass
     argv = fake_run.argvs[0]
     assert argv[argv.index("--cpus") + 1] == "1.5"
     assert argv[argv.index("--memory") + 1] == "512m"
     assert argv[argv.index("--memory-swap") + 1] == "512m"
 
-    for kwargs in ({"cpus": 0}, {"cpus": -1}, {"memory": "0g"}, {"memory": "abc"}):
+    for kwargs in ({"cpus": 0}, {"cpus": -1}, {"memory": "0g"}, {"memory": "abc"}, {"memory": "512Mi"}):
         with pytest.raises(ValueError):
             ContainerSandbox("swe/image:latest", "bad", run_dir=tmp_path, **kwargs)
 
@@ -402,30 +402,164 @@ def test_capture_patch_contains_only_agent_edits(box):
     assert ".bak" not in patch
 
 
+def test_read_file_returns_numbered_lines_and_validates_paths(box):
+    workdir = workdir_of(box)
+    (workdir / "empty.py").write_text("")
+    (workdir / "pkg").mkdir()
+
+    out, rc = box.read_file("calc.py", 1, 10)
+    assert rc == 0
+    assert out == "[calc.py: lines 1-2 of 2]\n   1 | def add(a, b):\n   2 |     return a - b"
+
+    empty_out, empty_rc = box.read_file("empty.py", 1, 10)
+    assert (empty_out, empty_rc) == ("[empty.py: empty file (0 lines)]", 0)
+
+    for bad_args, expected in (
+        (("missing.py", 1, 10), "file not found"),
+        (("pkg", 1, 10), "is a directory"),
+        (("calc.py", 5, 10), "exceeds file length"),
+        (("../escape.py", 1, 10), "escapes repository root"),
+        ((".git/config", 1, 10), "invalid repository file path"),
+    ):
+        err, err_rc = box.read_file(*bad_args)
+        assert err_rc == 1
+        assert expected in err
+
+
+def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
+    workdir = workdir_of(box)
+    (workdir / "many.py").write_text("".join(f"line_{i}\n" for i in range(1, 221)))
+    win_out, win_rc = box.read_file("many.py", 1, 200, max_chars=6000)
+    assert win_rc == 0
+    assert win_out.startswith("[many.py: lines 1-150 of 220]\n")
+    assert " 150 | line_150" in win_out
+    assert " 151 | line_151" not in win_out
+    assert win_out.endswith(
+        "[Stopped at line 150 of 220 (max 150 lines per read); "
+        "call read_file with start_line=151, end_line=200 to continue]"
+    )
+
+    (workdir / "wide.py").write_text("".join(f"row_{i:02d} = {'x' * 70}\n" for i in range(1, 41)))
+    cap_out, cap_rc = box.read_file("wide.py", 1, 40, max_chars=500)
+    assert cap_rc == 0
+    assert len(cap_out) <= 500
+    assert cap_out.startswith("[wide.py: lines 1-4 of 40]\n")
+    assert cap_out.endswith(
+        "[Stopped at line 4 of 40 (output limit 500 chars); call read_file with start_line=5, end_line=40 to continue]"
+    )
+
+
+def test_edit_file_replaces_unique_block_creates_files_and_rejects_invalid_edits(box):
+    workdir = workdir_of(box)
+    (workdir / "dup.py").write_text("x = 1\nx = 1\n")
+
+    err, rc = box.edit_file("calc.py", "return a * b", "return a + b")
+    assert rc == 1 and "old_str not found" in err
+    assert (workdir / "calc.py").read_text() == BUGGY_CALC
+
+    err, rc = box.edit_file("dup.py", "x = 1", "x = 2")
+    assert rc == 1 and "matched 2 locations" in err
+    assert (workdir / "dup.py").read_text() == "x = 1\nx = 1\n"
+
+    err, rc = box.edit_file("calc.py", "return a - b", "return (a + b")
+    assert rc == 1 and "SyntaxError" in err
+    assert (workdir / "calc.py").read_text() == BUGGY_CALC
+
+    for protected in ("conftest.py", "tests/conftest.py", "pyproject.toml", "evil.pth", "../escape.py"):
+        err, rc = box.edit_file(protected, "", "# x\n")
+        assert rc == 1
+        assert "protected" in err or "escapes" in err
+
+    out, rc = box.edit_file("pkg/helper.py", "", "OFFSET = 0\n")
+    assert rc == 0 and "Updated pkg/helper.py" in out
+    assert (workdir / "pkg/helper.py").read_text() == "OFFSET = 0\n"
+
+    err, rc = box.edit_file("pkg/helper.py", "", "OFFSET = 1\n")
+    assert rc == 1 and "already exists" in err
+
+    out, rc = box.edit_file("calc.py", "return a - b", "return a + b")
+    assert rc == 0 and "Updated calc.py around line 2:" in out
+    assert box.evaluate(EVAL_META, 60).resolved is True
+
+
+def test_snapshot_tree_and_diff_trees_track_step_deltas_without_mutating_baseline(box):
+    t0, files0 = box.snapshot_tree()
+    assert files0 == []
+
+    assert box.edit_file("calc.py", "return a - b", "return a * b")[1] == 0
+    assert box.edit_file("helper.py", "", "X = 1\n")[1] == 0
+    t1, files1 = box.snapshot_tree()
+    assert set(files1) == {"M\tcalc.py", "A\thelper.py"}
+    stat1, patch1 = box.diff_trees(t0, t1)
+    assert "calc.py" in stat1 and "helper.py" in stat1
+    assert "+    return a * b" in patch1 and "+X = 1" in patch1
+
+    t2, files2 = box.snapshot_tree()
+    assert t2 == t1 and set(files2) == {"M\tcalc.py", "A\thelper.py"}
+    assert box.diff_trees(t1, t2) == ("", "")
+
+    assert box.edit_file("calc.py", "return a * b", "return a + b")[1] == 0
+    t3, _ = box.snapshot_tree()
+    stat3, patch3 = box.diff_trees(t2, t3)
+    assert "calc.py" in stat3 and "helper.py" not in stat3
+    assert "-    return a * b" in patch3 and "+    return a + b" in patch3
+    assert "helper.py" not in patch3
+
+    cumulative = box.capture_patch()
+    assert "-    return a - b" in cumulative
+    assert "+    return a + b" in cumulative
+    assert "+++ b/helper.py" in cumulative
+    assert not (Path(box.git_dir) / "arbas-step.idx").exists()
+
+
 def test_evaluate_resolves_after_fix_and_restores_hidden_tests(box):
     fix(box)
     assert "test_calc.py" not in box.capture_patch()
     result = box.evaluate(EVAL_META, 60)
     assert result.resolved is True
-    assert (result.reward, result.partial_reward, result.timed_out) == (1.0, 1.0, False)
+    assert (result.partial_reward, result.timed_out) == (1.0, False)
     assert result.reason == "FAIL_TO_PASS 1/1 passed, PASS_TO_PASS 0/0 ok (f2p_only)"
     assert (workdir_of(box) / "test_calc.py").read_text() == TEST_CALC
 
 
 def test_evaluate_without_fix_fails(box):
     result = box.evaluate(EVAL_META, 60)
-    assert (result.reward, result.resolved, result.partial_reward, result.timed_out) == (0.0, False, 0.0, False)
+    assert (result.resolved, result.partial_reward, result.timed_out) == (False, 0.0, False)
     assert result.reason.startswith("FAIL_TO_PASS 0/1 passed")
 
 
 def test_evaluate_syntax_error_scores_zero(box):
     fix(box, "def add(:\n")
     result = box.evaluate(EVAL_META, 60)
-    assert (result.reward, result.resolved, result.timed_out) == (0.0, False, False)
+    assert (result.resolved, result.partial_reward, result.timed_out) == (False, 0.0, False)
 
 
 def test_evaluate_without_fail_to_pass_is_rejected(box):
-    assert box.evaluate({"FAIL_TO_PASS": []}, 60) == Evaluation(0.0, False, "no FAIL_TO_PASS in eval meta", False)
+    assert box.evaluate({"FAIL_TO_PASS": []}, 60) == Evaluation(
+        resolved=False, reason="no FAIL_TO_PASS in eval meta", timed_out=False
+    )
+
+
+def test_evaluate_scales_xdist_workers_with_container_cpus(box, monkeypatch):
+    calls: list[str] = []
+
+    def fake_bash(cmd: str, _timeout: float) -> tuple[str, int]:
+        calls.append(cmd)
+        if "import xdist" in cmd:
+            return ("", 0)
+        return ("PASSED test_calc.py::test_add\n", 0)
+
+    monkeypatch.setattr(box, "run_bash", fake_bash)
+    box.cpus = 1.0
+    assert box.evaluate(EVAL_META, 60).resolved is True
+    assert len(calls) == 1
+    assert "-p no:xdist" in calls[0]
+
+    calls.clear()
+    box.cpus = 3.5
+    assert box.evaluate(EVAL_META, 60).resolved is True
+    assert len(calls) == 2
+    assert "-n3" in calls[1]
 
 
 def test_evaluate_partial_credit_for_half_fixed_f2p(tmp_path):
@@ -433,7 +567,7 @@ def test_evaluate_partial_credit_for_half_fixed_f2p(tmp_path):
     box = make_sandbox(tmp_path, f2p, test_source=TEST_CALC)
     fix(box, HALF_FIXED_CALC)
     result = box.evaluate({"FAIL_TO_PASS": f2p, "PASS_TO_PASS": []}, 60)
-    assert (result.reward, result.resolved) == (0.0, False)
+    assert result.resolved is False
     assert result.partial_reward == 0.5
     assert result.reason.startswith("FAIL_TO_PASS 1/2 passed")
 

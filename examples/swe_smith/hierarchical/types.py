@@ -1,6 +1,6 @@
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Profile = Literal["research", "fix", "verify"]
 
@@ -76,8 +76,8 @@ class AgentRunResult(BaseModel):
 
 class AssignmentResult(AgentRunResult):
     assignment: TaskAssignment | None = None
-    patch_before: str | None = None
-    patch_after: str | None = None
+    step_patch: str | None = None
+    step_diff_stat: str | None = None
     judgment: Judgment | None = None
 
 
@@ -96,7 +96,7 @@ class AssignTaskArgs(BaseModel):
     )
     context: str = Field(
         default="",
-        description="Optional findings, file paths, or prior changes the worker needs.",
+        description="Optional findings, file paths, line ranges, or prior changes the worker needs.",
     )
 
     @field_validator("prompt")
@@ -105,6 +105,34 @@ class AssignTaskArgs(BaseModel):
         if not value.strip():
             raise ValueError("prompt must be a non-empty task instruction")
         return value
+
+
+class ReadFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, description="Repository-relative file path to read.")
+    start_line: int = Field(default=1, ge=1, description="1-indexed first line to read.")
+    end_line: int = Field(default=120, ge=1, description="1-indexed last line to read (inclusive, max 150 lines).")
+
+    @model_validator(mode="after")
+    def _check_line_range(self) -> Self:
+        if self.end_line < self.start_line:
+            raise ValueError("end_line must be >= start_line")
+        return self
+
+
+class EditFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, description="Repository-relative source file path to edit.")
+    old_str: str = Field(description="Exact unique text to replace (empty only when creating a new file).")
+    new_str: str = Field(description="Replacement text.")
+
+    @model_validator(mode="after")
+    def _check_non_identical(self) -> Self:
+        if self.old_str == self.new_str:
+            raise ValueError("old_str and new_str must differ")
+        return self
 
 
 class BashArgs(BaseModel):

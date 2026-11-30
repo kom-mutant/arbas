@@ -86,6 +86,7 @@ def test_docker_calls_scrub_api_keys(monkeypatch) -> None:
     monkeypatch.setattr(pull_images.subprocess, "run", fake)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
     monkeypatch.setenv("POLZA_API_KEY", "polza-secret")
+    monkeypatch.setenv("CUSTOM_API_KEY", "custom-secret")
     monkeypatch.setenv("AGL_KEY", "agl-secret")
     monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/custom.sock")
 
@@ -96,6 +97,7 @@ def test_docker_calls_scrub_api_keys(monkeypatch) -> None:
         assert env["DOCKER_HOST"] == "unix:///tmp/custom.sock"
         assert "OPENROUTER_API_KEY" not in env
         assert "POLZA_API_KEY" not in env
+        assert "CUSTOM_API_KEY" not in env
         assert "AGL_KEY" not in env
 
 
@@ -165,7 +167,7 @@ def test_prepare_images_and_main_pull_unique_images_and_fail_on_error(monkeypatc
     assert "Prepared 2 SWE-smith images." in out
     assert [c for c in fake.calls if c[1] == "pull"] == [["docker", "pull", "repo/b"]]
 
-    monkeypatch.setattr(pull_images.subprocess, "run", _FakeDocker(pull_error="network down"))
+    monkeypatch.setattr(pull_images.subprocess, "run", _FakeDocker(pull_error=""))
     monkeypatch.setattr(sys, "argv", ["pull_images.py", "--image", "repo/missing"])
     with pytest.raises(SystemExit, match="Failed to prepare SWE-smith images: repo/missing"):
         pull_images.main()

@@ -6,6 +6,7 @@ The agent runs on the host; ``ContainerSandbox`` starts a stock SWE-smith image 
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
@@ -30,144 +31,11 @@ _CMD_ENV = {
 _PROTECTED_NAMES = frozenset(
     {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py", "usercustomize.py"}
 )
-
-_PYTEST_RUNNER = """import shlex
-import sys
-import pytest
-
-# Load installed pytest before making project modules importable.
-sys.path.insert(0, sys.argv.pop(1))
-
-@pytest.hookimpl(optionalhook=True)
-def pytest_xdist_setupnodes(specs):
-    for spec in specs:
-        spec.python = shlex.quote(sys.executable) + " -I -B"
-
-raise SystemExit(pytest.main(sys.argv[1:], plugins=[sys.modules[__name__]]))
-"""
-
-_STATUS_RE = re.compile(
-    r"(?:^|\s)(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(\S+)|(\S+)\s+(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s|$)"
-)
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-
-_OVERLONG_WARNING = (
-    "The output of your last command was too long.\n"
-    "Please try a different command that produces less output.\n"
-    "If you're looking at a file you can use head, tail or sed to view a smaller "
-    "number of lines selectively.\n"
-    "If you're using grep or find and it produced too much output, use a more "
-    "selective search pattern.\n"
-    "If you really need the full output, redirect it to a file and search within it."
-)
-
-
-class Evaluation(NamedTuple):
-    reward: float
-    resolved: bool
-    reason: str
-    timed_out: bool
-    partial_reward: float = 0.0
-
-
-_REAPER_SCRIPT = (
-    "cat >/dev/null; "
-    'err=$(docker rm --force "$1" 2>&1 >/dev/null) && exit 0; '
-    'case "$err" in *"No such container"*|*"already in progress"*) exit 0;; esac; '
-    'printf "%s\\n" "$err" >&2; exit 1'
-)
-
-
-def _is_benign_rm_race(stderr: str) -> bool:
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    return bool(lines) and all("No such container" in line or "already in progress" in line for line in lines)
-
-
-def remove_run_containers(run_dir: Path) -> None:
-    """Remove every sandbox container started for ``run_dir``."""
-    listed = subprocess.run(
-        ["docker", "ps", "-aq", "--filter", f"label={RUN_LABEL}={run_dir.resolve()}"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if containers := listed.stdout.split():
-        removed = subprocess.run(
-            ["docker", "rm", "--force", *containers],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if removed.returncode != 0 and not _is_benign_rm_race(removed.stderr):
-            raise subprocess.CalledProcessError(removed.returncode, removed.args, removed.stdout, removed.stderr)
-
-
-def render_observation(returncode: int, output: str, obs_cap: int) -> str:
-    """Format a command result, eliding overlong outputs to a head+tail window."""
-    if len(output) < obs_cap:
-        return f"<returncode>{returncode}</returncode>\n<output>\n{output}</output>"
-    half = obs_cap // 2
-    return (
-        f"<returncode>{returncode}</returncode>\n"
-        f"<warning>\n{_OVERLONG_WARNING}\n</warning>\n"
-        f"<output_head>\n{output[:half]}\n</output_head>\n"
-        f"<elided_chars>\n{len(output) - obs_cap} characters elided\n</elided_chars>\n"
-        f"<output_tail>\n{output[-half:]}\n</output_tail>"
-    )
-
-
-def parse_test_statuses(test_output: str) -> dict[str, str]:
-    statuses: dict[str, str] = {}
-    for line in _ANSI_ESCAPE_RE.sub("", test_output).splitlines():
-        match = _STATUS_RE.search(line)
-        if not match:
-            continue
-        if match.group(1):
-            statuses[match.group(2)] = match.group(1)
-        else:
-            statuses[match.group(3)] = match.group(4)
-    return statuses
-
-
-def select_eval_nodes(eval_meta: dict[str, Any], *, f2p_only: bool) -> tuple[list[str], list[str]]:
-    """Return ``(FAIL_TO_PASS, PASS_TO_PASS)``; ``f2p_only`` keeps only PASS_TO_PASS in FAIL_TO_PASS files."""
-    fail_to_pass = list(eval_meta.get("FAIL_TO_PASS", []))
-    pass_to_pass = list(eval_meta.get("PASS_TO_PASS", []))
-    if f2p_only:
-        files = {node.split("::", 1)[0] for node in fail_to_pass}
-        pass_to_pass = [node for node in pass_to_pass if node.split("::", 1)[0] in files]
-    return fail_to_pass, pass_to_pass
-
-
-def _grade(
-    output: str, rc: int, fail_to_pass: list[str], pass_to_pass: list[str], timeout: int, f2p_only: bool
-) -> Evaluation:
-    timed_out = rc == 124
-    statuses = parse_test_statuses(output)
-    f2p_pass = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in fail_to_pass)
-    p2p_ok = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in pass_to_pass)
-    resolved = rc == 0 and f2p_pass == len(fail_to_pass) and p2p_ok == len(pass_to_pass)
-    partial_reward = float(resolved)
-    if rc == 1 and p2p_ok == len(pass_to_pass):
-        f2p_failed = sum(statuses.get(test) == "FAILED" for test in fail_to_pass)
-        if f2p_failed and f2p_pass + f2p_failed == len(fail_to_pass):
-            partial_reward = f2p_pass / len(fail_to_pass)
-    prefix = f"EVAL TIMEOUT after {timeout}s — " if timed_out else ""
-    suffix = " (f2p_only)" if f2p_only else ""
-    reason = (
-        f"{prefix}FAIL_TO_PASS {f2p_pass}/{len(fail_to_pass)} passed, "
-        f"PASS_TO_PASS {p2p_ok}/{len(pass_to_pass)} ok{suffix}"
-    )
-    return Evaluation(float(resolved), resolved, reason, timed_out, partial_reward)
-
-
-def _is_protected(path: str) -> bool:
-    return PurePosixPath(path).name in _PROTECTED_NAMES or path.endswith(".pth")
-
-
-def _format_cpus(cpus: float) -> str:
-    return str(int(cpus)) if cpus.is_integer() else str(cpus)
+_KILL_AFTER_SECONDS = 5
+_EXEC_HOST_MARGIN_SECONDS = 15
+_REAPER_STOP_TIMEOUT_SECONDS = 30
+_EXIT_TIMEOUT = 124
+_EXIT_SIGKILL = 137
 
 
 class ContainerSandbox:
@@ -175,6 +43,7 @@ class ContainerSandbox:
 
     root = TESTBED
     git_dir = _CONTAINER_GIT_DIR
+    cpus: float = 1.0
     python = "python"
     shell: tuple[str, ...] = ("bash", "-lc")  # login shell activates the image's conda env
 
@@ -201,8 +70,6 @@ class ContainerSandbox:
         self._reaper: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> ContainerSandbox:
-        # Start the reaper in its own session BEFORE `docker run` so even an immediate
-        # SIGKILL from LocalReconciler removes the container right away.
         reaper = subprocess.Popen(
             ["sh", "-c", _REAPER_SCRIPT, "arbas-reap", self.name],
             stdin=subprocess.PIPE,
@@ -242,11 +109,11 @@ class ContainerSandbox:
         assert reaper.stdin is not None
         reaper.stdin.close()
         try:
-            return reaper.wait(timeout=30)
+            return reaper.wait(timeout=_REAPER_STOP_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             reaper.kill()
             reaper.wait()
-            return 124
+            return _EXIT_TIMEOUT
 
     def _exec(
         self, argv: list[str], *, stdin: bytes | None = None, timeout: float
@@ -254,14 +121,14 @@ class ContainerSandbox:
         env = [arg for key, value in _CMD_ENV.items() for arg in ("-e", f"{key}={value}")]
         command = [
             "docker", "exec", *(["-i"] if stdin is not None else []), "-w", self.root, *env, self.name,
-            "timeout", "--kill-after=5", str(timeout), *argv,
+            "timeout", f"--kill-after={_KILL_AFTER_SECONDS}", str(timeout), *argv,
         ]  # fmt: skip
         return subprocess.run(
             command,
             input=stdin,
             stdin=None if stdin is not None else subprocess.DEVNULL,
             capture_output=True,
-            timeout=timeout + 15,
+            timeout=timeout + _EXEC_HOST_MARGIN_SECONDS,
         )
 
     def _run(self, argv: list[str], *, stdin: bytes | None = None, timeout: float = 120) -> bytes:
@@ -271,10 +138,12 @@ class ContainerSandbox:
             raise RuntimeError(f"{shlex.join(argv)} failed with exit {proc.returncode}: {detail}")
         return proc.stdout
 
-    def _git(self, *args: str, baseline: bool = False, timeout: float = 120) -> bytes:
+    def _git(self, *args: str, baseline: bool = False, index: str | None = None, timeout: float = 120) -> bytes:
         command = ["git", "-c", "safe.directory=*", "-c", "user.name=arbas", "-c", "user.email=arbas@local"]
         if baseline:
             command[1:1] = ["--git-dir", self.git_dir, "--work-tree", self.root]
+        if index is not None:
+            command[:0] = ["env", f"GIT_INDEX_FILE={index}"]
         return self._run([*command, *args], timeout=timeout)
 
     def _archive(self, rev: str, paths: list[str]) -> bytes:
@@ -303,13 +172,120 @@ class ContainerSandbox:
             proc = self._exec([*self.shell, command], timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             output = ((exc.stdout or b"") + (exc.stderr or b"")).decode(errors="replace")
-            return f"{output}\n[timed out after {timeout}s]", 124
+            return f"{output}\n[timed out after {timeout}s]", _EXIT_TIMEOUT
         except OSError as exc:
             return f"[failed to start: {exc}]", 1
         output = (proc.stdout + proc.stderr).decode(errors="replace")
-        if proc.returncode == 124 or (proc.returncode == 137 and time.monotonic() - started >= timeout):
-            return f"{output}\n[timed out after {timeout}s]", 124
+        # GNU `timeout --kill-after` exits 137 (128+SIGKILL) when the child ignores SIGTERM,
+        # whereas an immediate container OOM kill also exits 137 before `timeout` elapses.
+        timed_out = proc.returncode == _EXIT_TIMEOUT or (
+            proc.returncode == _EXIT_SIGKILL and time.monotonic() - started >= timeout
+        )
+        if timed_out:
+            return f"{output}\n[timed out after {timeout}s]", _EXIT_TIMEOUT
         return output, proc.returncode
+
+    def _run_python(self, code: str, path: str, *, stdin: bytes | None = None) -> bytes:
+        command = shlex.join(["exec", self.python, "-I", "-B", "-c", code, path])
+        return self._run([*self.shell, command], stdin=stdin, timeout=30)
+
+    def _workspace_file(self, path: str) -> tuple[str, str, bool]:
+        if not path.strip() or "\x00" in path:
+            raise ValueError(f"invalid path {path!r}")
+        raw = self._run_python(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "target = Path(sys.argv[1]).resolve()\n"
+            "print(json.dumps([str(Path.cwd()), str(target), target.is_file(), target.is_dir(), target.exists()]))",
+            path,
+        )
+        root, resolved, is_file, is_dir, exists = json.loads(raw)
+        target = PurePosixPath(resolved)
+        if not target.is_relative_to(root):
+            raise ValueError(f"path {path!r} escapes repository root")
+        relative = target.relative_to(root)
+        if ".git" in relative.parts or not relative.parts:
+            raise ValueError(f"invalid repository file path {path!r}")
+        if is_dir:
+            raise ValueError(f"{relative} is a directory, not a file")
+        if exists and not is_file:
+            raise ValueError(f"{relative} is not a regular file")
+        return resolved, relative.as_posix(), exists
+
+    def read_file(
+        self, path: str, start_line: int = 1, end_line: int = 120, *, max_chars: int = 6000
+    ) -> tuple[str, int]:
+        """Read a bounded, numbered range from a repository file."""
+        try:
+            target, relative, exists = self._workspace_file(path)
+            if not exists:
+                raise ValueError(f"file not found: {relative}")
+            contents = self._run(["cat", "--", target], timeout=30).decode(errors="replace")
+            return _numbered_window(contents, relative, start_line, end_line, max_chars), 0
+        except subprocess.TimeoutExpired:
+            return "Error: reading file timed out", _EXIT_TIMEOUT
+        except (ValueError, RuntimeError, OSError) as exc:
+            return f"Error: {exc}", 1
+
+    def edit_file(self, path: str, old_str: str, new_str: str) -> tuple[str, int]:
+        """Replace one exact match in a source file, or create a file if old_str is empty."""
+        try:
+            target, relative, exists = self._workspace_file(path)
+            if _is_protected(relative):
+                raise ValueError(f"modifying protected test/build file {relative!r} is forbidden")
+            if not exists and old_str:
+                raise ValueError(f"file not found: {relative}")
+            if exists and not old_str:
+                raise ValueError(f"{relative} already exists; pass a non-empty old_str")
+
+            content = ""
+            if exists:
+                content = self._run(["cat", "--", target], timeout=30).decode("utf-8")
+                content = content.replace("\r\n", "\n").replace("\r", "\n")
+            updated, line = _replace_unique(content, relative, old_str, new_str)
+            self._run_python(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "path = Path(sys.argv[1])\n"
+                "updated = sys.stdin.buffer.read()\n"
+                "if path.name.endswith('.py'):\n"
+                "    compile(updated.decode('utf-8'), str(path), 'exec')\n"
+                "path.parent.mkdir(parents=True, exist_ok=True)\n"
+                "path.write_bytes(updated)",
+                target,
+                stdin=updated.encode("utf-8"),
+            )
+            return f"Updated {relative} around line {line}:", 0
+        except subprocess.TimeoutExpired:
+            return "Error: editing file timed out", _EXIT_TIMEOUT
+        except (ValueError, RuntimeError, OSError) as exc:
+            return f"Error: {exc}", 1
+
+    def snapshot_tree(self) -> tuple[str, list[str]]:
+        """Snapshot the worktree without changing its baseline or primary index."""
+        index = f"{self.git_dir}/arbas-step.idx"
+        try:
+            self._git("read-tree", "HEAD", baseline=True, index=index, timeout=60)
+            self._git("add", "-A", "--", ".", baseline=True, index=index, timeout=60)
+            tree = self._git("write-tree", baseline=True, index=index, timeout=60).decode().strip()
+        finally:
+            self._run(["rm", "-f", "--", index], timeout=60)
+        files = self._git("-c", "core.fileMode=false", "diff", "--name-status", "HEAD", tree, baseline=True, timeout=60)
+        return tree, files.decode(errors="replace").splitlines()
+
+    def diff_trees(self, before_tree: str, after_tree: str) -> tuple[str, str]:
+        """Return ``(diff_stat, unified_diff)`` between two worktree snapshots."""
+        if before_tree == after_tree:
+            return "", ""
+        stat = (
+            self._git("-c", "core.fileMode=false", "diff", "--stat", before_tree, after_tree, baseline=True, timeout=60)
+            .decode(errors="replace")
+            .strip()
+        )
+        patch = self._git(
+            "-c", "core.fileMode=false", "diff", before_tree, after_tree, baseline=True, timeout=60
+        ).decode(errors="replace")
+        return stat, patch
 
     def capture_patch(self) -> str:
         """Return ``git diff`` against the baseline commit, raising if Git fails."""
@@ -325,13 +301,19 @@ class ContainerSandbox:
             if archive:
                 self._run(["tar", "-xmf", "-", "-C", self.root], stdin=archive, timeout=60)
 
+    def _xdist_flag(self) -> str:
+        workers = max(1, int(self.cpus))
+        if workers < 2:
+            return "-p no:xdist"
+        has_xdist = self.run_bash(f"{self.python} -I -B -c 'import xdist'", 30)[1] == 0
+        return f"-n{workers}" if has_xdist else "-p no:xdist"
+
     def evaluate(self, eval_meta: dict[str, Any], timeout: int, *, f2p_only: bool = True) -> Evaluation:
         fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
         if not fail_to_pass:
-            return Evaluation(0.0, False, "no FAIL_TO_PASS in eval meta", False)
+            return Evaluation(resolved=False, reason="no FAIL_TO_PASS in eval meta", timed_out=False)
         self._restore_harness()
-        has_xdist = self.run_bash(f"{self.python} -I -B -c 'import xdist'", 30)[1] == 0
-        flags = "-n4" if has_xdist else "-p no:xdist"
+        flags = self._xdist_flag()
         nodes = " ".join(shlex.quote(node) for node in fail_to_pass + pass_to_pass)
         output, rc = self.run_bash(
             f"{self.python} -I -B -c {shlex.quote(_PYTEST_RUNNER)} {shlex.quote(self.root)} "
@@ -339,3 +321,180 @@ class ContainerSandbox:
             timeout,
         )
         return _grade(output, rc, fail_to_pass, pass_to_pass, timeout, f2p_only)
+
+
+# Passed via `python -I -B -c` because stock SWE-smith containers have no bind mounts or custom packages:
+# imports installed `pytest` before adding `/testbed` to `sys.path` so agent edits cannot shadow `pytest`.
+_PYTEST_RUNNER = """import shlex
+import sys
+import pytest
+
+sys.path.insert(0, sys.argv.pop(1))
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_setupnodes(specs):
+    for spec in specs:
+        spec.python = shlex.quote(sys.executable) + " -I -B"
+
+raise SystemExit(pytest.main(sys.argv[1:], plugins=[sys.modules[__name__]]))
+"""
+
+# The worker owns the pipe. When it exits, even via SIGKILL, the script sees EOF and removes its container.
+_REAPER_SCRIPT = r"""
+cat >/dev/null
+err=$(docker rm --force "$1" 2>&1 >/dev/null) && exit 0
+case "$err" in
+    *"No such container"*|*"already in progress"*) exit 0 ;;
+esac
+printf '%s\n' "$err" >&2
+exit 1
+"""
+
+
+def _is_benign_rm_race(stderr: str) -> bool:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return bool(lines) and all("No such container" in line or "already in progress" in line for line in lines)
+
+
+def remove_run_containers(run_dir: Path) -> None:
+    """Remove every sandbox container started for ``run_dir``."""
+    listed = subprocess.run(
+        ["docker", "ps", "-aq", "--filter", f"label={RUN_LABEL}={run_dir.resolve()}"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if containers := listed.stdout.split():
+        removed = subprocess.run(
+            ["docker", "rm", "--force", *containers],
+            capture_output=True,
+            text=True,
+            timeout=_REAPER_STOP_TIMEOUT_SECONDS,
+        )
+        if removed.returncode != 0 and not _is_benign_rm_race(removed.stderr):
+            raise subprocess.CalledProcessError(removed.returncode, removed.args, removed.stdout, removed.stderr)
+
+
+def render_observation(returncode: int, output: str, obs_cap: int) -> str:
+    """Format a command result, eliding overlong outputs to a head+tail window."""
+    if len(output) <= obs_cap:
+        return f"<returncode>{returncode}</returncode>\n<output>\n{output}</output>"
+    half = obs_cap // 2
+    return (
+        f"<returncode>{returncode}</returncode>\n"
+        "<warning>\nOutput truncated. Use read_file for a line range or narrow the bash command.\n</warning>\n"
+        f"<output_head>\n{output[:half]}\n</output_head>\n"
+        f"<elided_chars>\n{len(output) - obs_cap} characters elided\n</elided_chars>\n"
+        f"<output_tail>\n{output[-half:]}\n</output_tail>"
+    )
+
+
+def parse_test_statuses(test_output: str) -> dict[str, str]:
+    """Read pytest progress lines and short test summaries."""
+    status = r"PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS"
+    result_line = re.compile(
+        rf"(?:^|\s)(?P<summary_status>{status})\s+(?P<summary_test>\S+)"
+        rf"|(?P<progress_test>\S+)\s+(?P<progress_status>{status})(?:\s|$)"
+    )
+    plain_output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", test_output)
+    statuses: dict[str, str] = {}
+    for line in plain_output.splitlines():
+        if match := result_line.search(line):
+            test = match["summary_test"] or match["progress_test"]
+            statuses[test] = match["summary_status"] or match["progress_status"]
+    return statuses
+
+
+def select_eval_nodes(eval_meta: dict[str, Any], *, f2p_only: bool) -> tuple[list[str], list[str]]:
+    """Return ``(FAIL_TO_PASS, PASS_TO_PASS)``; ``f2p_only`` keeps only PASS_TO_PASS in FAIL_TO_PASS files."""
+    fail_to_pass = list(eval_meta.get("FAIL_TO_PASS", []))
+    pass_to_pass = list(eval_meta.get("PASS_TO_PASS", []))
+    if f2p_only:
+        files = {node.split("::", 1)[0] for node in fail_to_pass}
+        pass_to_pass = [node for node in pass_to_pass if node.split("::", 1)[0] in files]
+    return fail_to_pass, pass_to_pass
+
+
+class Evaluation(NamedTuple):
+    """Result of running the task's tests."""
+
+    resolved: bool
+    reason: str
+    timed_out: bool
+    partial_reward: float = 0.0
+
+
+def _grade(
+    output: str, rc: int, fail_to_pass: list[str], pass_to_pass: list[str], timeout: int, f2p_only: bool
+) -> Evaluation:
+    timed_out = rc == _EXIT_TIMEOUT
+    statuses = parse_test_statuses(output)
+    f2p_pass = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in fail_to_pass)
+    p2p_ok = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in pass_to_pass)
+    resolved = rc == 0 and f2p_pass == len(fail_to_pass) and p2p_ok == len(pass_to_pass)
+    partial_reward = float(resolved)
+    if rc == 1 and p2p_ok == len(pass_to_pass):
+        f2p_failed = sum(statuses.get(test) == "FAILED" for test in fail_to_pass)
+        if f2p_failed and f2p_pass + f2p_failed == len(fail_to_pass):
+            partial_reward = f2p_pass / len(fail_to_pass)
+    prefix = f"EVAL TIMEOUT after {timeout}s — " if timed_out else ""
+    suffix = " (f2p_only)" if f2p_only else ""
+    reason = (
+        f"{prefix}FAIL_TO_PASS {f2p_pass}/{len(fail_to_pass)} passed, "
+        f"PASS_TO_PASS {p2p_ok}/{len(pass_to_pass)} ok{suffix}"
+    )
+    return Evaluation(resolved, reason, timed_out, partial_reward)
+
+
+def _is_protected(path: str) -> bool:
+    return PurePosixPath(path).name in _PROTECTED_NAMES or path.endswith(".pth")
+
+
+def _format_cpus(cpus: float) -> str:
+    return str(int(cpus)) if cpus.is_integer() else str(cpus)
+
+
+def _numbered_window(contents: str, path: str, start: int, end: int, max_chars: int) -> str:
+    lines = contents.splitlines()
+    total = len(lines)
+    if not lines:
+        return f"[{path}: empty file (0 lines)]"[:max_chars]
+    if start > total:
+        raise ValueError(f"start_line={start} exceeds file length ({total} lines) in {path}")
+    target_end = min(end, total)
+    window_end = min(target_end, start + 149)
+
+    numbered = []
+    for line in range(start, window_end + 1):
+        text = lines[line - 1]
+        if len(text) > 500:
+            text = f"{text[:500]} ... [+{len(text) - 500} chars]"
+        numbered.append(f"{line:4d} | {text}")
+
+    while numbered:
+        last = start + len(numbered) - 1
+        parts = [f"[{path}: lines {start}-{last} of {total}]", *numbered]
+        if last < target_end:
+            reason = f"output limit {max_chars} chars" if last < window_end else "max 150 lines per read"
+            parts.append(
+                f"[Stopped at line {last} of {total} ({reason}); "
+                f"call read_file with start_line={last + 1}, end_line={min(target_end, last + 120)} to continue]"
+            )
+        output = "\n".join(parts)
+        if len(output) <= max_chars:
+            return output
+        numbered.pop()
+    return f"[{path}: no complete line fits the output limit; narrow the requested range]"[:max_chars]
+
+
+def _replace_unique(content: str, path: str, old_str: str, new_str: str) -> tuple[str, int]:
+    if not old_str:
+        return new_str, 1
+    matches = content.count(old_str)
+    if matches == 0:
+        raise ValueError(f"old_str not found in {path}; read the target lines and match exact indentation")
+    if matches > 1:
+        raise ValueError(f"old_str matched {matches} locations in {path}; include surrounding lines")
+    line = content.count("\n", 0, content.index(old_str)) + 1
+    return content.replace(old_str, new_str, 1), line

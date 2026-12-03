@@ -6,6 +6,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from omegaconf import OmegaConf
 
@@ -63,7 +64,13 @@ async def test_spawn_passes_explicit_rollout_identity_mode_and_env_map(
     create_subprocess = AsyncMock(return_value=proc)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess)
 
-    assert await reconciler._spawn_for(rollout)
+    api.get.return_value = httpx.Response(
+        200,
+        json={"rollout": rollout.model_dump(mode="json")},
+        request=httpx.Request("GET", "http://controller:8080/api/rollouts/rollout-1"),
+    )
+    assert await reconciler._spawn_for(rollout.model_copy(update={"input": None}))
+    api.get.assert_awaited_once_with("/api/rollouts/rollout-1")
 
     spawn_call = create_subprocess.await_args
     assert spawn_call is not None
@@ -76,5 +83,6 @@ async def test_spawn_passes_explicit_rollout_identity_mode_and_env_map(
     assert env["AGL_OPENAI_BASE_URL"] == (
         f"{expected_base_url}/proxy/rollout/rollout-1/attempt/0/mode/{expected_mode}/openai/v1"
     )
+    assert env["AGL_ROLLOUT_URL"] == f"{expected_base_url}/api/rollouts/rollout-1"
     assert env["AGL_EVENT_URL"] == f"{expected_base_url}/api/rollouts/rollout-1/attempt/0/events"
     patch.assert_awaited_once()

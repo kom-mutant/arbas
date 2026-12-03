@@ -245,7 +245,7 @@ tzdata==2026.6
 urllib3==2.8.0
 uvicorn==0.54.0
 uvloop==0.23.0
-verl==0.8.0+arbas.2
+verl==0.8.0+arbas.4
 virtualenv==21.14.5
 vllm @ https://wheels.vllm.ai/ee0da84ab9e04ac7610e28580af62c365e898389/vllm-0.24.0%2Bcu129-cp38-abi3-manylinux_2_28_x86_64.whl
 wandb==0.31.0

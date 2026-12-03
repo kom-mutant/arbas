@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import importlib.util
 import json
 import os
@@ -19,13 +20,15 @@ import sysconfig
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, TextIO
 
 import httpx
+
+from agentlightning.config import redact_secrets
 
 from .hierarchical.config import AgentSettings, parse_memory_bytes, resolve_worker_api_keys
 from .hierarchical.sandbox import remove_run_containers
@@ -48,12 +51,41 @@ def main(argv: list[str] | None = None) -> int:
     _load_profile_env(args.profile_name)
     if args.command == "worker":
         return run_worker()
+    if args.command == "evaluate":
+        from .verified import evaluate
+
+        evaluate(
+            args.run_dir,
+            data_dir=args.data_dir,
+            checkpoint=args.checkpoint,
+            fixed_subagent=args.fixed_subagent,
+            max_workers=args.max_workers,
+        )
+        return 0
     env_config = os.environ.get("AGL_TRAIN_CONFIG")
     config_source = args.config or (Path(env_config) if env_config else DEFAULT_CONFIG)
-    return run_train(args.name, config_source, remote=args.remote)
+    with _lock_run_dir(args.run_dir) if args.run_dir is not None else nullcontext():
+        return run_train(
+            args.name,
+            config_source,
+            remote=args.remote,
+            run_dir=args.run_dir,
+            data_dir=args.data_dir,
+            agent_mode=args.agent_mode,
+            prefetch_images=args.prefetch_images,
+        )
 
 
-def run_train(name: str, config_source: Path, *, remote: bool = False) -> int:
+def run_train(
+    name: str,
+    config_source: Path,
+    *,
+    remote: bool = False,
+    run_dir: Path | None = None,
+    data_dir: Path | None = None,
+    agent_mode: str | None = None,
+    prefetch_images: bool = False,
+) -> int:
     """Run gateway and trainer. Rollouts run here too, unless ``remote`` leaves them to a ``worker``."""
     if not os.environ.get("AGL_KEY"):
         if remote:
@@ -68,18 +100,31 @@ def run_train(name: str, config_source: Path, *, remote: bool = False) -> int:
     output_root = Path(os.environ.get("AGL_OUTPUT_DIR") or (Path.cwd() / DEFAULT_OUTPUT_SUBDIR))
     output_root.mkdir(parents=True, exist_ok=True)
 
-    run_dir, config, images, settings = prepare_run(config_source, output_root, name, remote=remote)
+    run_dir, config, images, settings = prepare_run(
+        config_source, output_root, name, remote=remote, run_dir=run_dir, data_dir=data_dir, agent_mode=agent_mode
+    )
     os.environ.update(AGL_RUN_DIR=str(run_dir), AGL_RUN_NAME=run_dir.name)
+    if "wandb" in config.get("trainer", {}).get("logger", []):
+        identity = json.loads((run_dir / "run_identity.json").read_text())
+        os.environ.update(WANDB_RUN_ID=identity["wandb_run_id"], WANDB_RESUME="allow", WANDB_DIR=str(run_dir))
     server_log = run_dir / f"{run_dir.name}-server.log"
     print(f"Experiment: {run_dir.name}")
     print(f"Server log: {server_log}")
 
     sandbox_cfg = settings.sandbox
+    if config.get("experiment", {}).get("require_dataset_manifest"):
+        from .preflight import validate_resources
+
+        validate_resources(run_dir, config, settings, local_workers=not remote)
     if remote:
         summary = _budget_summary(sandbox_cfg.max_workers, sandbox_cfg.cpus, sandbox_cfg.memory)
         print(f"Sandbox limits: {summary} (default max_workers={sandbox_cfg.max_workers})", flush=True)
     else:
-        prepare_images(images)
+        if sandbox_cfg.image_cache_gib:
+            if prefetch_images:
+                prepare_images(images, cache_bytes=sandbox_cfg.image_cache_gib * 1024**3)
+        else:
+            prepare_images(images)
         _warn_if_docker_limits_unsupported()
         max_workers = _resolve_worker_budget(
             default_max_workers=sandbox_cfg.max_workers, cpus=sandbox_cfg.cpus, memory=sandbox_cfg.memory
@@ -99,6 +144,7 @@ def run_train(name: str, config_source: Path, *, remote: bool = False) -> int:
             "RAY_TMPDIR": str(run_tmp),
             "VERL_WEIGHT_TRANSFER_IPC_DIR": str(ipc_dir),
             "TENSORBOARD_DIR": str(tensorboard_dir),
+            "ARBAS_STOP_FILE": os.environ.get("ARBAS_STOP_FILE") or str(run_tmp / "stop-after-step"),
         }
         if cpath:
             trainer_env["CPATH"] = cpath
@@ -164,7 +210,7 @@ def run_worker() -> int:
         if active is not None:
             run_dir = output_root / str(active["run_id"])
             run_dir.mkdir(parents=True, exist_ok=True)
-            if active.get("images"):
+            if active.get("images") and not active.get("image_cache_gib"):
                 prepare_images(active["images"])
             raw_max = active.get("max_workers")
             default_max = int(raw_max) if isinstance(raw_max, int) and raw_max >= 1 else DEFAULT_MAX_WORKERS
@@ -283,7 +329,14 @@ def allocate_run_dir(root: Path, name: str) -> Path:
 
 
 def prepare_run(
-    source: Path, root: Path, requested_name: str, *, remote: bool = False
+    source: Path,
+    root: Path,
+    requested_name: str,
+    *,
+    remote: bool = False,
+    run_dir: Path | None = None,
+    data_dir: Path | None = None,
+    agent_mode: str | None = None,
 ) -> tuple[Path, DictConfig, list[str], AgentSettings]:
     from omegaconf import OmegaConf
 
@@ -292,6 +345,11 @@ def prepare_run(
     if not source.expanduser().resolve().is_file():
         raise SystemExit(f"ERROR: config file does not exist: {source}")
     config = load_experiment_config(source)
+    if data_dir is not None:
+        config.data.train_files = str(data_dir.expanduser().resolve() / "train.jsonl")
+        config.data.val_files = str(data_dir.expanduser().resolve() / "val.jsonl")
+    if agent_mode is not None:
+        config.agents.agent_mode = agent_mode
     name = requested_name or str(OmegaConf.select(config, "experiment.name") or "")
     _validate_run_name(name)
     latest = root / "latest"
@@ -323,8 +381,18 @@ def prepare_run(
         except ValueError as exc:
             raise SystemExit(f"ERROR: {exc}") from exc
 
-    run_dir = allocate_run_dir(root, name)
-    OmegaConf.save(config, run_dir / "training.yaml")
+    explicit_run = run_dir is not None
+    run_dir = run_dir.expanduser().resolve() if run_dir is not None else allocate_run_dir(root, name)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    uses_wandb = "wandb" in config.get("trainer", {}).get("logger", [])
+    if explicit_run or uses_wandb or OmegaConf.select(config, "experiment.require_dataset_manifest", default=False):
+        from .preflight import validate_data
+
+        _bind_run(run_dir, redact_secrets(OmegaConf.to_container(config, resolve=True)), validate_data(config))
+    saved_config = run_dir / "training.yaml"
+    temporary_config = saved_config.with_suffix(".tmp")
+    OmegaConf.save(config, temporary_config)
+    temporary_config.replace(saved_config)
 
     if remote:
         manifest = run_dir / ".active.json"
@@ -334,6 +402,7 @@ def prepare_run(
                     "run_id": run_dir.name,
                     "images": images,
                     "max_workers": settings.sandbox.max_workers,
+                    "image_cache_gib": settings.sandbox.image_cache_gib,
                     "cpus": settings.sandbox.cpus,
                     "memory": settings.sandbox.memory,
                 }
@@ -343,9 +412,47 @@ def prepare_run(
         manifest.replace(root / ACTIVE_MANIFEST)
 
     link = run_dir / ".latest"
-    link.symlink_to(run_dir.name)
+    link.unlink(missing_ok=True)
+    link.symlink_to(run_dir.name if run_dir.parent == root.resolve() else run_dir)
     link.replace(latest)
     return run_dir, config, images, settings
+
+
+@contextmanager
+def _lock_run_dir(path: Path) -> Iterator[None]:
+    run_dir = path.expanduser().resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / ".run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"Another training process owns {run_dir}") from None
+        yield
+
+
+def _bind_run(run_dir: Path, config: dict, hashes: dict[str, str]) -> None:
+    """Pin training parameters while allowing paths and node limits to change."""
+    config["experiment"].pop("name", None)
+    for key in ("train_files", "val_files"):
+        config["data"].pop(key)
+    for key in ("max_workers", "cpus", "memory", "image_cache_gib"):
+        config["agents"]["sandbox"].pop(key, None)
+    ray_init = config.get("ray_kwargs", {}).get("ray_init", {})
+    for key in ("num_cpus", "object_store_memory"):
+        ray_init.pop(key, None)
+    env = ray_init.get("runtime_env", {}).get("env_vars", {})
+    for key in ("HF_HOME", "HF_HUB_CACHE", "TMPDIR", "RAY_TMPDIR", "XDG_CACHE_HOME", "UV_CACHE_DIR"):
+        env.pop(key, None)
+    path = run_dir / "run_identity.json"
+    if path.exists():
+        previous = json.loads(path.read_text())
+        if previous["config"] != config or previous["data_sha256"] != hashes:
+            raise ValueError("Run configuration or dataset changed; use the original settings or a new --run-dir")
+        return
+    payload = {"config": config, "data_sha256": hashes, "wandb_run_id": secrets.token_hex(8)}
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, indent=2))
+    temporary.replace(path)
 
 
 def _scratch_dir() -> Path:
@@ -452,10 +559,15 @@ def _supervise_training(
             raise SystemExit(f"Cannot supervise trainer processes: {os.strerror(ctypes.get_errno())}")
 
     stop_signal: int | None = None
+    checkpoint_requested = False
 
     def request_stop(signum: int, _frame: object) -> None:
         nonlocal stop_signal
         stop_signal = signum
+
+    def request_checkpoint(_signum: int, _frame: object) -> None:
+        nonlocal checkpoint_requested
+        checkpoint_requested = True
 
     with ExitStack() as stack:
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -463,6 +575,10 @@ def _supervise_training(
             stack.callback(signal.signal, signum, previous_handler)
 
         proc_env = {**os.environ, **(trainer_env or {})}
+        stop_file = proc_env.get("ARBAS_STOP_FILE")
+        if stop_file:
+            previous_usr1 = signal.signal(signal.SIGUSR1, request_checkpoint)
+            stack.callback(signal.signal, signal.SIGUSR1, previous_usr1)
         server_proc: subprocess.Popen[str] | None = None
         trainer_proc: subprocess.Popen[str] | None = None
         controller_proc: subprocess.Popen[str] | None = None
@@ -531,6 +647,9 @@ def _supervise_training(
                 trainer_logger.start()
 
                 while trainer_proc.poll() is None and stop_signal is None and log_error is None:
+                    if checkpoint_requested and stop_file:
+                        Path(stop_file).touch()
+                        checkpoint_requested = False
                     if server_proc is not None and server_proc.poll() is not None:
                         failed_service_log = server_log
                         break
@@ -745,6 +864,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     train.add_argument("name", nargs="?", default="", help="Experiment name (default: experiment.name from the YAML)")
     train.add_argument("--config", type=Path, default=None, help="Experiment YAML (default: training.yaml)")
     train.add_argument("--profile", default=None, help="Machine profile from ~/.config/arbas/<name>.env")
+    train.add_argument("--run-dir", type=Path, help="Persistent directory for a new or resumed run")
+    train.add_argument("--data-dir", type=Path, help="Directory with train.jsonl, val.jsonl and sources.json")
+    train.add_argument("--agent-mode", choices=("hierarchical", "single"))
+    train.add_argument("--prefetch-images", action="store_true", help="Fill the local Docker cache before training")
     train.add_argument(
         "--remote", action="store_true", help="Leave rollouts to a 'worker' on another machine that has Docker."
     )
@@ -753,7 +876,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     worker.add_argument("profile_pos", nargs="?", default="", metavar="profile", help="Machine profile name")
     worker.add_argument("--profile", default=None, help="Machine profile from ~/.config/arbas/<name>.env")
 
+    evaluation = commands.add_parser("evaluate", help="Grade a checkpoint on all 500 SWE-bench Verified tasks")
+    evaluation.add_argument("--run-dir", required=True, type=Path)
+    evaluation.add_argument("--data-dir", type=Path)
+    evaluation.add_argument("--checkpoint", type=Path, help="Default: latest complete checkpoint")
+    evaluation.add_argument("--fixed-subagent", help="Use one model from the trained pool for the routing ablation")
+    evaluation.add_argument("--max-workers", type=int, default=4)
+    evaluation.add_argument("--profile", default=None, help="Machine profile from ~/.config/arbas/<name>.env")
+
     args = parser.parse_args(argv)
+    if args.command == "evaluate" and args.max_workers < 1:
+        parser.error("--max-workers must be positive")
     positional = getattr(args, "profile_pos", "")
     if args.profile is not None and positional:
         parser.error("specify profile either positionally or with --profile, not both")

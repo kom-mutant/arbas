@@ -144,6 +144,7 @@ celerybeat.pid
 .venv/
 .venv.bak/
 .venv-tb/
+.venv-verified/
 env/
 venv/
 ENV/

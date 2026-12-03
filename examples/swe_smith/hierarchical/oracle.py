@@ -1,22 +1,25 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import math
 import os
 import pickle
 import re
 import tempfile
+import time
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import numpy as np
 
 from .config import Config
-from .types import AgentSpec, AssignmentResult, ModelSettings, TaskAssignment
+from .types import AgentSpec, AssignmentResult, ModelSettings, Profile, TaskAssignment
+
+_RESERVATION_SECONDS = 3600
 
 
 class ModelRouter:
@@ -33,20 +36,32 @@ class ModelRouter:
             raise ValueError("oracle.checkpoint must be set when run_dir is not provided")
         self.learn = oracle.learn and config.mode != "val"
         self.seed = oracle.seed
+        self.warmup_assignments = oracle.warmup_assignments
+        self.alpha_ucb = oracle.alpha_ucb
         self.cost_weight = oracle.cost_weight
         self.cost_ref = oracle.cost_ref
+        self.max_turns = config.orchestrator.max_turns
         self.score_source = "semantic_judge" if oracle.feedback == "semantic" else "final_swe_raw_reward"
-        self.features = HashingFeatures()
         self.selector = self._load()
         self.episode_id = uuid4().hex
+        self.rng = np.random.default_rng(np.random.SeedSequence([self.seed, int(self.episode_id, 16)]))
+        self.reservations: set[str] = set()
         self.choices: list[tuple[np.ndarray, dict[str, Any]]] = []
 
     def _load(self) -> LinUCB:
         if not self.checkpoint.exists():
-            return LinUCB(self.models, dim=self.features.dim, seed=self.seed)
+            return LinUCB(
+                self.models, feature_names=_AssignmentFeatures._fields, alpha_ucb=self.alpha_ucb, seed=self.seed
+            )
         selector = LinUCB.load(self.checkpoint)
         if selector.models != self.models:
             raise ValueError("oracle.models differs from the checkpoint pool; use a new oracle.checkpoint")
+        if getattr(selector, "feature_names", None) != _AssignmentFeatures._fields:
+            raise ValueError(
+                f"Oracle checkpoint {self.checkpoint} has an incompatible feature schema. "
+                "Use a compatible checkpoint or start a new run."
+            )
+        selector.alpha_ucb = self.alpha_ucb
         return selector
 
     @contextmanager
@@ -77,76 +92,155 @@ class ModelRouter:
         agent: AgentSpec,
         assignment: TaskAssignment,
         defaults: ModelSettings,
+        *,
+        turn: int,
+        previous_assignments: Sequence[AssignmentResult],
+        workspace_files: Sequence[str] | None,
     ) -> ModelSettings:
-        prompt = (
-            f"Profile: {agent.profile}\nTask: {assignment.prompt}\n"
-            f"Original issue: {problem[:1000]}\nContext: {assignment.context}"
+        features = np.asarray(
+            _assignment_features(
+                problem,
+                agent.profile,
+                assignment,
+                turn=turn,
+                max_turns=self.max_turns,
+                previous_assignments=previous_assignments,
+                workspace_files=workspace_files,
+            ),
+            dtype=float,
         )
-        features = self.features(prompt)
-        model = self.selector.select(features)
+        program_id = f"{self.episode_id}:{len(self.choices)}"
+        if self.learn:
+            with self._training_state() as selector:
+                now = time.time()
+                selector.reservations = {key: value for key, value in selector.reservations.items() if value[1] > now}
+                live = Counter(model for model, _ in selector.reservations.values())
+                uncovered = [
+                    model for model in self.models if selector.pulls[selector.index[model]] < self.warmup_assignments
+                ]
+                if uncovered:
+                    counts = [selector.pulls[selector.index[model]] + live[model] for model in uncovered]
+                    least_assigned = min(counts)
+                    candidates = [
+                        model for model, count in zip(uncovered, counts, strict=True) if count == least_assigned
+                    ]
+                    model = str(self.rng.choice(candidates))
+                else:
+                    model = selector.choose(features, self.rng)
+                selector.reservations[program_id] = (model, now + _RESERVATION_SECONDS)
+            self.reservations.add(program_id)
+        else:
+            model = self.selector.choose(features, self.rng, explore=False)
         decision: dict[str, Any] = {
-            "program_id": f"{self.episode_id}:{len(self.choices)}",
+            "program_id": program_id,
             "agent_name": agent.name,
             "profile": agent.profile,
             "model": model,
-            "prompt": prompt,
             "features": features.tolist(),
         }
         self.choices.append((features, decision))
         return defaults.model_copy(update={"model": model})
 
-    def feedback(self, scores: Sequence[float | None], results: Sequence[AssignmentResult]) -> None:
+    def feedback(self, scores: Sequence[float | None], results: Sequence[AssignmentResult], *, resolved: bool) -> None:
         for (_, decision), result, score in zip(self.choices, results, scores, strict=True):
-            cost = result.usage.completion_tokens
-            reward = oracle_reward(score, cost, self.cost_weight, self.cost_ref) if score is not None else None
+            cost = result.usage.cost_usd
+            quality = None if score is None or result.infrastructure_error else score * (1.0 if resolved else 0.25)
+            reward = oracle_reward(quality, cost, self.cost_weight, self.cost_ref) if quality is not None else None
             decision.update(
                 score=score,
                 cost=cost,
+                cost_estimated=result.usage.cost_estimated,
+                resolved=resolved,
                 reward=reward,
                 status=result.status,
                 learned=False,
             )
-        scored = [(features, decision) for features, decision in self.choices if decision["reward"] is not None]
-        if not self.learn or not scored:
+        if not self.learn or not self.reservations:
             return
 
-        # One locked read-modify-write per episode merges this episode into whatever others have learned.
         with self._training_state() as selector:
-            for _, decision in self.choices:
+            for (features, decision), result in zip(self.choices, results, strict=True):
+                selector.reservations.pop(decision["program_id"], None)
+                if result.infrastructure_error:
+                    continue
                 selector.record_selection(decision["model"])
-            for features, decision in scored:
-                selector.update(features, decision["model"], decision["reward"])
-                decision["learned"] = True
+                if decision["reward"] is not None:
+                    selector.update(features, decision["model"], decision["reward"])
+                    decision["learned"] = True
+        self.reservations.clear()
+
+    def release(self) -> None:
+        if self.reservations:
+            with self._training_state() as selector:
+                for program_id in self.reservations:
+                    selector.reservations.pop(program_id, None)
+            self.reservations.clear()
 
     def report(self) -> dict[str, Any]:
         return {
             "learning": self.learn,
             "checkpoint": str(self.checkpoint),
             "score_source": self.score_source,
-            "cost_unit": "completion_tokens",
+            "cost_unit": "usd",
             "decisions": [decision for _, decision in self.choices],
             "selector": self.selector.state(),
         }
 
 
-_TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]+|\d+|[^\sA-Za-z0-9_]")
+_ERROR_MARKER = re.compile(r"\b(?:[Tt]raceback|[Ee]rror|\w+Error)\b")
+_PYTHON_FILE = re.compile(r"\b[\w./-]+\.py\b")
 
 
-class HashingFeatures:
-    """Hashed bag of words plus length and bias features (64-dim, L2-normalised)."""
+class _AssignmentFeatures(NamedTuple):
+    profile_research: bool
+    profile_fix: bool
+    profile_verify: bool
+    turn_progress: float
+    assignment_progress: float
+    is_repeat_profile: bool
+    prev_failed_or_limit: bool
+    has_workspace_changes: bool
+    workspace_file_count: float
+    issue_length: float
+    assignment_prompt_length: float
+    context_length: float
+    has_error_marker: bool
+    mentions_multiple_python_files: bool
+    bias: float
 
-    dim = 64
-    max_tokens = 512
 
-    def __call__(self, prompt: str) -> np.ndarray:
-        x = np.zeros(self.dim, dtype=float)
-        for token in _TOKEN.findall(prompt.lower())[: self.max_tokens]:
-            digest = int(hashlib.blake2b(token.encode(), digest_size=4).hexdigest(), 16)
-            x[digest % (self.dim - 2)] += 1.0
-        x[-2] = min(len(prompt) / 4000.0, 1.0)
-        x[-1] = 1.0
-        x /= max(float(np.linalg.norm(x)), 1.0)
-        return x
+def _assignment_features(
+    problem: str,
+    profile: Profile,
+    assignment: TaskAssignment,
+    *,
+    turn: int,
+    max_turns: int,
+    previous_assignments: Sequence[AssignmentResult],
+    workspace_files: Sequence[str] | None,
+) -> _AssignmentFeatures:
+    changed_files = len(workspace_files) if workspace_files is not None else 0
+    previous = previous_assignments[-1] if previous_assignments else None
+    issue_and_context = f"{problem}\n{assignment.context}"
+    python_files = set(_PYTHON_FILE.findall(f"{issue_and_context}\n{assignment.prompt}"))
+    # Lengths count characters and saturate so one long issue cannot dominate the vector.
+    return _AssignmentFeatures(
+        profile_research=profile == "research",
+        profile_fix=profile == "fix",
+        profile_verify=profile == "verify",
+        turn_progress=turn / max_turns,
+        assignment_progress=(len(previous_assignments) + 1) / max(1, max_turns - 1),
+        is_repeat_profile=any(result.profile == profile for result in previous_assignments),
+        prev_failed_or_limit=previous is not None and previous.status in {"failed", "step_limit"},
+        has_workspace_changes=changed_files > 0,
+        workspace_file_count=min(changed_files / 8, 1.0),
+        issue_length=min(len(problem) / 2500, 1.0),
+        assignment_prompt_length=min(len(assignment.prompt) / 1024, 1.0),
+        context_length=min(len(assignment.context) / 2000, 1.0),
+        has_error_marker=_ERROR_MARKER.search(issue_and_context) is not None,
+        mentions_multiple_python_files=len(python_files) >= 2,
+        bias=1.0,
+    )
 
 
 def oracle_reward(score: float, cost: float, cost_weight: float, cost_ref: float) -> float:
@@ -174,8 +268,9 @@ class LinUCB:
     def __init__(
         self,
         models: Sequence[str],
-        dim: int = 64,
-        alpha_ucb: float = 1.0,
+        *,
+        feature_names: Sequence[str],
+        alpha_ucb: float,
         lam: float = 1.0,
         seed: int = 0,
     ) -> None:
@@ -183,7 +278,8 @@ class LinUCB:
         if not self.models:
             raise ValueError("models must be non-empty")
         self.index = {model: i for i, model in enumerate(self.models)}
-        self.d = int(dim)
+        self.feature_names = tuple(feature_names)
+        self.d = len(self.feature_names)
         self.alpha_ucb = float(alpha_ucb)
         self.rng = np.random.default_rng(seed)
         k = len(self.models)
@@ -193,24 +289,29 @@ class LinUCB:
         self.pulls = np.zeros(k, dtype=int)
         self.n_select = 0
         self.n_update = 0
+        self.reservations: dict[str, tuple[str, float]] = {}
 
-    def scores(self, features: np.ndarray) -> dict[str, float]:
+    def scores(self, features: np.ndarray, *, explore: bool = True) -> dict[str, float]:
         x = _check_features(features, self.d)
         out: dict[str, float] = {}
         for j, model in enumerate(self.models):
             a_inv = self._Ainv[j]
             theta = a_inv @ self.b[j]
-            out[model] = float(theta @ x + self.alpha_ucb * math.sqrt(max(float(x @ a_inv @ x), 0.0)))
+            score = float(theta @ x)
+            if explore:
+                score += self.alpha_ucb * math.sqrt(max(float(x @ a_inv @ x), 0.0))
+            out[model] = score
         return out
 
     def select(self, features: np.ndarray) -> str:
-        self.n_select += 1
-        ucb = self.scores(features)
-        vals = np.array([ucb[model] for model in self.models])
+        model = self.choose(features, self.rng)
+        self.record_selection(model)
+        return model
+
+    def choose(self, features: np.ndarray, rng: np.random.Generator, *, explore: bool = True) -> str:
+        vals = np.array(list(self.scores(features, explore=explore).values()))
         best = np.flatnonzero(vals >= vals.max() - 1e-12)
-        choice = int(self.rng.choice(best))
-        self.pulls[choice] += 1
-        return self.models[choice]
+        return self.models[int(rng.choice(best))]
 
     def record_selection(self, model: str) -> None:
         self.n_select += 1
@@ -232,6 +333,8 @@ class LinUCB:
             "n_update": self.n_update,
             "alpha_ucb": self.alpha_ucb,
             "dim": self.d,
+            "feature_names": list(self.feature_names),
+            "theta": {model: (self._Ainv[j] @ self.b[j]).tolist() for j, model in enumerate(self.models)},
             "pulls": {model: int(self.pulls[j]) for j, model in enumerate(self.models)},
         }
 

@@ -1,143 +1,217 @@
-# Запуск ARBAS
+# Обучение ARBAS и одиночного агента
 
-Агент (оркестратор, субагенты, судья) всегда работает **на хосте**. Docker нужен только для
-песочницы: на каждый роллаут поднимается контейнер из штатного образа SWE-smith с
-`--network=none`, без bind-монтирований и без ключей. Внутрь заходят лишь команды `bash` и
-`pytest` через `docker exec`. Поэтому подходит и обычный Docker, и rootless, а адреса вида
-`host.docker.internal` / `10.0.2.2` не нужны. Kubernetes не используется.
+Оба режима обучают Qwen3.5-2B через GRPO. Ревизия весов, Full FT, FP8-роллауты,
+песочница и тестовая награда заданы общим конфигом. В режиме `hierarchical`
+оркестратор делегирует работу моделям OpenRouter и обучает LinUCB. В режиме
+`single` модель сама вызывает `read_file`, `edit_file` и `bash`.
 
-Роллауты запускает `LocalReconciler`: по одному процессу `hierarchical.run:RolloutWorker` на роллаут.
-Остаётся выбрать, где работает этот контроллер.
+## Модели OpenRouter
 
-```mermaid
-flowchart LR
-    subgraph GPU["GPU-сервер"]
-        T[Тренер VERL + vLLM] --- G[agl-server]
-    end
-    subgraph D["Машина с Docker"]
-        C[agl-controller] --> W["RolloutWorker (хост)"]
-        W -- "docker exec" --> S["контейнер --network=none"]
-    end
-    C -- "127.0.0.1 или SSH-туннель" --> G
-    W -- "HTTPS" --> LLM[Polza / OpenRouter]
-```
+Пул LinUCB и резервные цены в долларах за миллион токенов заданы в `training.yaml`.
+Если API вернул стоимость вызова, LinUCB использует её. `oracle.cost_ref` равен
+$0.003 на назначение.
 
-## Режим 1: всё на одной машине (Docker разрешён, в том числе rootless)
+| Роль | Модель | Вход | Выход |
+| --- | --- | ---: | ---: |
+| Субагент, модель по умолчанию | `qwen/qwen3.7-flash` | 0.030 | 0.130 |
+| Субагент | `deepseek/deepseek-v4.1-flash` | 0.051 | 0.203 |
+| Субагент | `minimax/minimax-m3.1-flash` | 0.075 | 0.300 |
+| Судья | `google/gemma-4-26b-a4b-it` | 0.048 | 0.173 |
 
-```bash
-bash examples/swe_smith/run.sh train smoke-h200 [--config path.yaml] [--profile имя]
-```
+OpenRouter выбирает по цене среди провайдеров, поддерживающих параметры запроса
+и квантизацию из списка `bf16`, `fp16`, `fp8`, `mxfp8`, `unknown`.
+Субагенты используют `reasoning.effort: low`, у судьи reasoning выключен.
+На ход оркестратора и субагента отводится до 4 096 токенов, на ответ судьи — 1 024.
 
-Команда подтягивает образы, поднимает шлюз, контроллер и тренер и по завершению останавливает
-процессы и удаляет контейнеры, помеченные идентификатором запуска. Порт выбирается автоматически,
-фиксируется через `AGL_SERVER_PORT`.
+## Данные и окружение
 
-## Режим 2: GPU-сервер без Docker + отдельная машина с Docker
+Положите готовый набор в постоянный каталог с файлами `train.jsonl`,
+`val.jsonl` и `sources.json`. В train 2 000 задач Nemotron/SWE-smith,
+в val 500 задач SWE-bench Verified. При старте лаунчер проверяет SHA-256,
+уникальность задач и пересечения репозиториев.
 
-На GPU-сервере:
+`training_pilot.yaml` использует первые 4 задачи и батч из 2 задач.
+`training.yaml` использует все 2 000 задач и батч из 8.
+Оба конфига делают по 4 попытки на задачу. Для обучения запускаются целевые
+тесты и регрессии из тех же файлов. Все тесты Verified запускает официальный
+harness после обучения.
 
-```bash
-bash examples/swe_smith/run.sh train smoke-a100 --remote
-```
-
-На машине с Docker (Mac, VM или другой сервер):
+Установите окружение из выделения Linux x86_64 с доступом к источникам пакетов.
 
 ```bash
-bash examples/swe_smith/run.sh worker ipavlov
+bash examples/swe_smith/setup_training.sh
+bash examples/swe_smith/setup_training.sh --verified
 ```
 
-`--remote` публикует `outputs/swe-smith/active.json` и ждёт воркера. `worker` открывает
-SSH-туннель `127.0.0.1:18080 -> 127.0.0.1:8080` на GPU-сервере (только loopback), читает оттуда
-`active.json`, подтягивает нужные образы и запускает контроллер. При завершении убирает контейнеры и
-закрывает туннель. Без `SSH_TARGET` воркер подключается к `127.0.0.1:8080` напрямую.
-На обеих машинах должна быть одна версия кода.
 
-## Каталоги запусков
+Первый вызов синхронизирует `.venv` на Python 3.12 с `requirements.txt`
+и собирает VERL 0.8.0 с патчем FP8 для Qwen3.5. Второй ставит
+`swebench==5.0.2` из `verified-requirements.txt` в `.venv-verified`.
+Для пересборки lockfile обучения используется `setup_training.sh --lock`.
+Команда пересборки lockfile Verified записана в его заголовке.
 
-Имя после `train` — подпись эксперимента (по умолчанию `experiment.name` из YAML).
-Каталог запуска создаётся в формате `outputs/swe-smith/<name>-<MMDD-HH>/` по
-локальному времени (при повторном запуске в тот же час добавляется суффикс
-`-2`, `-3`). Внутри сохраняются снимок `training.yaml`, логи
-`<run_id>-server.log`, `<run_id>-trainer.log`, `<run_id>-controller.log` (или `-worker.log`), TensorBoard и checkpoints. Результаты роллаутов лежат в `rollouts/<attempt>/`, состояние ORACLE — в `oracle/linucb.pkl`.
-Симлинк `outputs/swe-smith/latest` указывает на последний запуск.
+Храните `OPENROUTER_API_KEY` для режима `hierarchical` и `WANDB_API_KEY`
+в `~/.config/arbas/machine.env` с правами 600. Судья использует тот же ключ
+OpenRouter. Для `single` нужен только ключ W&B. При уже выполненном
+`wandb login` можно использовать сохранённую авторизацию.
+`WANDB_MODE=offline` включает запись метрик без отправки в W&B.
 
-Временные файлы тренера и сокетов Ray лежат в отдельной папке запуска.
-Лаунчер очищает её при штатном завершении или остановке через SIGINT/SIGTERM.
-В Slurm по умолчанию данные пишутся в `SLURM_JOB_SCRATCH`, а лаунчер передаёт
-Ray короткий путь к нему. Каталог можно переопределить через `AGL_TMPDIR`.
+## Пилоты на Slurm
 
-## Настройка окружения (`.env`)
+Отправляйте задания с login-ноды из корня репозитория. Создайте `outputs/slurm`
+до первого `sbatch`. Slurm открывает файлы вывода до выполнения скрипта и
+дописывает в них при повторном запуске с тем же JobID.
 
-Подготовьте GPU-окружение командой `bash examples/swe_smith/setup_training.sh`.
-Скрипт создаёт `.venv` на Python 3.12 от `uv` и до установки пакетов проверяет
-наличие `Python.h`, который нужен Triton для компиляции. На Slurm `.venv` может
-быть симлинком на ваш каталог окружения.
-
-Прямые зависимости обучения перечислены в `requirements.in`. Установщик
-берёт версии всего дерева зависимостей из `requirements.txt`. После изменения
-прямых зависимостей пересоберите этот файл на Linux x86_64 командой
-`bash examples/swe_smith/setup_training.sh --lock`.
-
-На отдельной машине с Docker (без GPU/VERL) создайте окружение воркера одной командой:
-`uv venv --python 3.12 .venv && uv pip install -e ".[worker]"`. Скрипт `run.sh` всегда использует
-`.venv` в корне репозитория (если он есть, даже поверх чужого `VIRTUAL_ENV`) и сохраняет
-`CUDA_VISIBLE_DEVICES`, выданный `gpu-run` или Slurm.
-
-На GPU-сервере создайте `~/.config/arbas/machine.env`:
-
-```env
-AGL_KEY=общий-ключ-связи
-```
-
-Для `worker` создайте `~/.config/arbas/ipavlov.env` (или `h200.env` / `machine.env`):
-
-```env
-SSH_TARGET=ipavlov-a100
-REMOTE_REPO_DIR=/data/home/valeriy_gaideek/arbas
-AGL_KEY=общий-ключ-связи
-POLZA_API_KEY=ключ-polza
-```
-
-Указывайте переменную окружения из `agents.subagent.api_key_env` (или универсальную
-`SUBAGENT_API_KEY`). Ключи остаются в памяти процесса на хосте и
-в контейнер не попадают.
-
-Локальный порт туннеля (`18080`), порт шлюза на сервере (`8080`) и путь к `active.json`
-(`$REMOTE_REPO_DIR/outputs/swe-smith/active.json`) вычисляются автоматически; переопределяются через
-`AGL_SERVER_PORT`, `AGL_SSH_REMOTE_PORT`, `AGL_REMOTE_OUTPUT_DIR`. Ограничьте права:
-`chmod 600 ~/.config/arbas/*.env`.
-
-## Изоляция песочницы и лимиты ресурсов
-
-- Контейнер: `--network=none`, без монтирований и секретов, жёсткий лимит CPU/RAM на задачу
-  (`--cpus`, `--memory`, `--memory-swap`), мгновенное удаление через хостовый reaper-процесс при
-  гибели или тайм-ауте воркера (плюс запасной `sleep <ttl>` и `remove_run_containers`).
-- Бюджет ресурсов на Docker-машине задаётся в `agents.sandbox` (`max_workers`, `cpus`, `memory`,
-  по умолчанию 8 воркеров × 1 CPU / 6g RAM). На конкретной машине число воркеров можно переопределить
-  через `AGL_MAX_LOCAL_JOBS` в `.env` (например, уменьшить для ноутбука или для Slurm-узла, где
-  часть памяти нужна тренеру VERL). Для работы `--cpus`/`--memory` под rootless Docker необходимо
-  делегирование cgroup v2 (`cpu memory`); если демон его не поддерживает, лаунчер выведет предупреждение.
-- Перед стартом агента `setup` берёт ветку задачи, сохраняет тесты `FAIL_TO_PASS` из `HEAD~1` в памяти
-  хоста, удаляет `/testbed/.git` и создаёт отдельный репозиторий с одним коммитом только для диффа.
-  Истории с фиксом внутри контейнера нет.
-- Перед оценкой конфигурация тестов (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`,
-  `pyproject.toml`, `sitecustomize.py`, `*.pth`) возвращается к состоянию коммита задачи, а скрытые
-  тесты кладутся обратно; `pytest` запускается с `-I -B`.
-
-## Единый конфиг `training.yaml`
-
-Все параметры эксперимента, VERL, Ray и агентов собраны в одном файле
-`examples/swe_smith/training.yaml`. Для нового эксперимента скопируйте его рядом
-и передайте через `--config`:
+Пилот использует `brainlab-short` с лимитом в два часа. В этом классе задания
+защищены от вытеснения заданиями `normal`, `highmem` и `batch` своей лаборатории.
 
 ```bash
-bash examples/swe_smith/run.sh train my-exp --config examples/swe_smith/my-exp.yaml
+data_dir="$HOME/arbas-data/experiment"
+mkdir -p outputs/slurm
+
+sbatch --job-name=arb-pilot --qos=brainlab-short --time=02:00:00 \
+  examples/swe_smith/train.sbatch "$HOME/arbas-runs/arb-pilot" \
+  --data-dir "$data_dir" --config examples/swe_smith/training_pilot.yaml --agent-mode hierarchical
+
+sbatch --job-name=single-pilot --qos=brainlab-short --time=02:00:00 \
+  examples/swe_smith/train.sbatch "$HOME/arbas-runs/single-pilot" \
+  --data-dir "$data_dir" --config examples/swe_smith/training_pilot.yaml --agent-mode single
 ```
 
-Секция `agents:` валидируется схемой `AgentSettings` (`hierarchical/config.py`)
-прямо при старте до запуска Ray и передаётся воркеру одним JSON-параметром
-`ARBAS_AGENT_CONFIG`:
-- `orchestrator`, `subagent`, `judge` — модели, лимиты ходов/токенов, температура, `reasoning`;
-- `sandbox` — лимиты ресурсов и параллелизма (`max_workers`, `cpus`, `memory`), тайм-ауты команд/оценки/API, ожидание шлюза, лимит вывода, `f2p_only`;
-- `reward` — штрафы за число ходов и длину промпта на обучении;
-- `oracle` — список моделей (`models: []` отключает роутинг), чекпоинт `linucb.pkl`, веса стоимости и тип обратной связи (`semantic` / `episode`).
+
+`train.sbatch` открывает rootless Docker через `slurm-docker-session`.
+Имя workspace зависит от каталога запуска. Кэш Hugging Face хранится в
+`SLURM_CACHE_DIR`, чекпойнты живут в указанном постоянном каталоге.
+Изнутри уже выделенной сессии с Docker ту же конфигурацию можно запустить через
+`run.sh train --run-dir … --data-dir … --config … --agent-mode …`.
+
+Для проверки восстановления отправьте `USR1` скрипту задания ещё во время
+сбора первого батча.
+
+```bash
+scancel --batch --signal=USR1 JOB_ID
+```
+
+
+За час до лимита времени Slurm отправляет `USR1` в batch-shell. Тренер завершает
+текущий шаг и публикует чекпойнт. Если обучение ещё не закончено, скрипт пробует
+`scontrol requeue`. При отказе скрипт указывает путь к чекпойнту и завершает задание
+с кодом 0. Для продолжения повторите тот же `sbatch`.
+[Сигнал по лимиту времени](https://slurm.schedmd.com/sbatch.html#OPT_signal)
+
+При вытеснении `brainlab-batch` получает `SIGTERM` в шаге `srun` и до 120 секунд
+на завершение. Slurm сам возвращает задание в очередь. Возобновление берёт
+последний опубликованный чекпойнт с оптимизатором, позицией в данных и LinUCB.
+Работа после этой точки может повториться. В полном конфиге периодический
+чекпойнт пишется каждые четыре шага.
+
+Перед большим запуском сверяйте на обоих пилотах ненулевой градиент, конечные
+log-probs, ноль разрывов траекторий, загрузку обновлённых весов в vLLM и следующий
+шаг после возобновления. В `episode_metrics` смотрите число назначений,
+решаемость, `usage/subagent/*` и `usage/judge/*`. Пилот даёт 16 попыток на режим.
+Для запуска с изменившимся конфигом укажите новый каталог эксперимента.
+Проверьте RAM в строках `.batch` и `.0` команды
+`sacct` по JobID пилота. `MaxRSS` показывает максимум по задачам шага.
+[Поля sacct](https://slurm.schedmd.com/sacct.html#SECTION_Job-Accounting-Fields)
+
+```bash
+sacct -j JOB_ID --format=JobID,State,ExitCode,AllocTRES,MaxRSS
+```
+
+## Полное обучение на Slurm
+
+Каждое задание запрашивает одну H200 и 112 GiB RAM. Два таких задания одного
+пользователя одновременно помещаются только на разных нодах при лимите
+128 GiB на ноду. Отправляйте их без `--nodelist`, чтобы Slurm мог выбрать
+любую свободную ноду и при первом запуске, и после вытеснения.
+
+```bash
+data_dir="$HOME/arbas-data/experiment"
+mkdir -p outputs/slurm
+
+sbatch --job-name=arb-full examples/swe_smith/train.sbatch "$HOME/arbas-runs/arb-full" \
+  --data-dir "$data_dir" --config examples/swe_smith/training.yaml --agent-mode hierarchical
+
+sbatch --job-name=single-full examples/swe_smith/train.sbatch "$HOME/arbas-runs/single-full" \
+  --data-dir "$data_dir" --config examples/swe_smith/training.yaml --agent-mode single
+```
+
+Эти задания используют `brainlab-batch` с лимитом 72 часа. Храните каталоги
+запусков в `$HOME`, чтобы они были доступны на обеих нодах. Пути к данным, лимит
+воркеров и локальные ресурсы Ray можно менять при неизменном содержимом
+датасета и параметрах обучения.
+
+## Артефакты и ресурсы
+
+- `checkpoints/` хранит две опубликованные точки. Закладывайте место для записи
+  ещё одной полной точки. В `run_identity.json` записаны SHA-256 данных,
+  параметры обучения и постоянный ID W&B.
+- Завершённые эпизоды сжимаются в `.json.gz`. При публикации чекпойнта
+  старые эпизоды удаляются до лимита `rollout_trace_limit_gib` (8 GiB).
+  Логи тренера, шлюза и контроллера пишутся отдельно.
+- Образы скачиваются по мере надобности. `--prefetch-images`
+  заполняет кэш заранее. Настройка `image_cache_gib` (120 GiB)
+  ограничивает объём учтённых образов. Удаляются только образы,
+  загруженные этим кэшем, когда у них нет контейнеров. Хранилище Docker на
+  `/data` остаётся на ноде между заданиями. При нехватке свободного места
+  Docker-сессия может не запуститься. В своей сессии проверьте `docker system df`
+  и удалите ненужные собственные образы командой `docker image rm IMAGE`.
+- Песочницы запускаются с `--network=none`, без монтирований и секретов.
+  В `slurm-docker-session` контейнеры и хостовые процессы делят общий бюджет
+  CPU, RAM и 4 096 процессов и потоков на задание на каждой ноде. Пределы задаёт
+  cgroup Slurm. Действие флагов Docker `--memory`, `--cpus` и `--pids-limit`
+  в этой схеме не гарантируется. `train.sbatch` задаёт по одному потоку для
+  OpenMP и BLAS и отключает параллелизм токенизаторов.
+- По умолчанию работают до четырёх песочниц. Если пилот показал запас RAM,
+  CPU и потоков, можно отправить полный запуск как `AGL_MAX_LOCAL_JOBS=8 sbatch …`.
+  Снова проверьте расход ресурсов после увеличения параллелизма.
+
+## Оценка на 500 задачах Verified
+
+Запускайте оценку в выделении с GPU и отдельным Docker workspace. Пример
+из корня репозитория на login-ноде.
+
+```bash
+srun -p gpu --qos=brainlab-normal --time=1-00:00:00 --gres=gpu:h200:1 \
+  --ntasks=1 -c16 --mem=112G --pty slurm-docker-session --workspace arbas-verified -- bash
+```
+
+Если открываете несколько Docker-сессий на одной ноде, задайте каждой своё имя
+workspace. Команды оценки выполняйте внутри открытой сессии. По умолчанию берётся
+последний полный чекпойнт, `--checkpoint` выбирает конкретный. Веса экспортируются
+на время генерации. Предсказания и отчёт harness сохраняются в
+`RUN_DIR/verified/` под хешем весов, конфига, датасета и состояния LinUCB.
+Повторный запуск продолжает с сохранённых предсказаний.
+
+```bash
+bash examples/swe_smith/run.sh evaluate --run-dir "$HOME/arbas-runs/arb-full" \
+  --data-dir "$HOME/arbas-data/experiment"
+
+bash examples/swe_smith/run.sh evaluate --run-dir "$HOME/arbas-runs/single-full" \
+  --data-dir "$HOME/arbas-data/experiment"
+```
+
+
+`--max-workers` задаёт размер батча и параллелизм генерации и оценки (по умолчанию 4).
+Harness проверяет каждый батч на уже загруженных образах. Образы батча удерживаются
+в Docker-кэше до окончания проверки. Если они вместе превышают лимит кэша,
+уменьшите `--max-workers`. В Verified-песочнице используется conda-окружение
+`testbed`, если оно есть в образе.
+
+При оценке LinUCB выбирает модель с максимальной предсказанной наградой.
+Для проверки вклада роутера добавьте к запуску ARBAS
+`--fixed-subagent qwen/qwen3.7-flash`. Эта оценка попадёт в отдельную папку.
+
+## Отдельная машина с Docker
+
+Для GPU-сервера без Docker запустите `run.sh train --remote` с теми же
+`--data-dir` и `--config`. В `~/.config/arbas/machine.env` задайте общий
+`AGL_KEY` для сервера и воркера. На машине с Docker установите воркер
+`uv venv --python 3.12 .venv && uv pip install -e '.[worker]'`.
+
+Создайте там профиль `~/.config/arbas/ipavlov.env` с `SSH_TARGET`,
+`REMOTE_REPO_DIR`, `AGL_KEY` и ключом OpenRouter для `hierarchical`.
+Команда `bash examples/swe_smith/run.sh worker ipavlov` откроет loopback-туннель
+на сервер и запустит контроллер. На двух машинах используйте одну версию кода.
+Для общего чекпойнта LinUCB тренер и воркеры должны видеть один каталог
+запуска через общую файловую систему.

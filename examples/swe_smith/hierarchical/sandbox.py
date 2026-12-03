@@ -14,6 +14,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
+from ..pull_images import cached_image
 from .config import normalize_memory_limit
 
 RUN_LABEL = "arbas.run"
@@ -31,11 +32,34 @@ _CMD_ENV = {
 _PROTECTED_NAMES = frozenset(
     {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py", "usercustomize.py"}
 )
+_ARTIFACT_IGNORES = (
+    "__pycache__/",
+    "*.py[cod]",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    "*.egg-info/",
+    ".coverage",
+    "*.tmp",
+)
+# A repository's .gitignore can override info/exclude, so staging must exclude artifacts too.
+_PATCH_PATHS = (
+    ".",
+    *(f":(exclude,glob)**/{pattern}" for pattern in _ARTIFACT_IGNORES if not pattern.endswith("/")),
+    *(f":(exclude,glob)**/{pattern.rstrip('/')}/**" for pattern in _ARTIFACT_IGNORES),
+)
 _KILL_AFTER_SECONDS = 5
 _EXEC_HOST_MARGIN_SECONDS = 15
 _REAPER_STOP_TIMEOUT_SECONDS = 30
 _EXIT_TIMEOUT = 124
 _EXIT_SIGKILL = 137
+_PYTEST_FINISHED = "ARBas: pytest finished"
+_SEARCH_WORKSPACE = Path(__file__).with_name("search_workspace.py").read_text(encoding="utf-8")
+_ACTIVATE_VERIFIED_ENV = (
+    "if [[ -d /opt/miniconda3/envs/testbed ]]; then\n"
+    "    source /opt/miniconda3/bin/activate && conda activate testbed || exit $?\n"
+    "fi\n"
+)
 
 
 class ContainerSandbox:
@@ -46,6 +70,7 @@ class ContainerSandbox:
     cpus: float = 1.0
     python = "python"
     shell: tuple[str, ...] = ("bash", "-lc")  # login shell activates the image's conda env
+    _shell_prefix = ""
 
     def __init__(
         self,
@@ -56,6 +81,7 @@ class ContainerSandbox:
         cpus: float = 1.0,
         memory: str = "6g",
         ttl_seconds: int = 7200,
+        image_cache_gib: int = 0,
     ) -> None:
         if cpus <= 0:
             raise ValueError("cpus must be positive")
@@ -65,6 +91,7 @@ class ContainerSandbox:
         self.cpus = float(cpus)
         self.memory = normalize_memory_limit(memory)
         self.ttl_seconds = ttl_seconds
+        self.image_cache_bytes = image_cache_gib * 1024**3
         self._tests = b""
         self._configs = b""
         self._reaper: subprocess.Popen[bytes] | None = None
@@ -77,19 +104,20 @@ class ContainerSandbox:
             start_new_session=True,
         )
         try:
-            subprocess.run(
-                [
-                    "docker", "run", "--detach", "--rm", "--init", "--pull=never", "--network=none",
-                    "--cpus", _format_cpus(self.cpus),
-                    "--memory", self.memory,
-                    "--memory-swap", self.memory,
-                    "--name", self.name,
-                    "--label", f"{RUN_LABEL}={self.run_dir.resolve()}",
-                    self.image, "sleep", str(self.ttl_seconds),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )  # fmt: skip
+            with cached_image(self.image, self.image_cache_bytes):
+                subprocess.run(
+                    [
+                        "docker", "run", "--detach", "--rm", "--init", "--pull=never", "--network=none",
+                        "--cpus", _format_cpus(self.cpus),
+                        "--memory", self.memory,
+                        "--memory-swap", self.memory,
+                        "--name", self.name,
+                        "--label", f"{RUN_LABEL}={self.run_dir.resolve()}",
+                        self.image, "sleep", str(self.ttl_seconds),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )  # fmt: skip
         except BaseException:
             self._close_reaper(reaper)
             raise
@@ -160,16 +188,27 @@ class ContainerSandbox:
         self._tests = self._archive("HEAD~1", test_files)
         tracked = self._git("ls-files", "-z").decode().split("\0")
         self._configs = self._archive("HEAD", [path for path in tracked if path and _is_protected(path)])
+        self._init_baseline()
 
+    def setup_verified(self, base_commit: str) -> None:
+        """Initialize a worktree from the unpatched Verified instance image."""
+        self._git("checkout", "--detach", base_commit)
+        self._init_baseline()
+        self._shell_prefix = _ACTIVATE_VERIFIED_ENV
+
+    def _init_baseline(self) -> None:
         self._run(["rm", "-rf", f"{self.root}/.git", self.git_dir])
         self._git("init", "-q", baseline=True)
-        self._git("add", "-A", baseline=True)
+        info_dir = f"{self.git_dir}/info"
+        self._run(["mkdir", "-p", info_dir])
+        self._run(["tee", "-a", f"{info_dir}/exclude"], stdin=("\n" + "\n".join(_ARTIFACT_IGNORES) + "\n").encode())
+        self._git("add", "-A", "--", *_PATCH_PATHS, baseline=True)
         self._git("commit", "-q", "-m", "baseline", "--allow-empty", baseline=True)
 
     def run_bash(self, command: str, timeout: float) -> tuple[str, int]:
         started = time.monotonic()
         try:
-            proc = self._exec([*self.shell, command], timeout=timeout)
+            proc = self._exec([*self.shell, self._shell_prefix + command], timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             output = ((exc.stdout or b"") + (exc.stderr or b"")).decode(errors="replace")
             return f"{output}\n[timed out after {timeout}s]", _EXIT_TIMEOUT
@@ -186,8 +225,20 @@ class ContainerSandbox:
         return output, proc.returncode
 
     def _run_python(self, code: str, path: str, *, stdin: bytes | None = None) -> bytes:
-        command = shlex.join(["exec", self.python, "-I", "-B", "-c", code, path])
-        return self._run([*self.shell, command], stdin=stdin, timeout=30)
+        return self._run(self._python_command(code, path), stdin=stdin, timeout=30)
+
+    def _python_command(self, code: str, path: str) -> list[str]:
+        return [
+            *self.shell,
+            self._shell_prefix + 'exec "$@"',
+            "arbas-python",
+            self.python,
+            "-I",
+            "-B",
+            "-c",
+            code,
+            path,
+        ]
 
     def _workspace_file(self, path: str) -> tuple[str, str, bool]:
         if not path.strip() or "\x00" in path:
@@ -212,8 +263,31 @@ class ContainerSandbox:
             raise ValueError(f"{relative} is not a regular file")
         return resolved, relative.as_posix(), exists
 
+    def find_files(self, pattern: str, path: str = ".", *, max_chars: int = 6000) -> tuple[str, int]:
+        return self._search_workspace(path, pattern, None, max_chars)
+
+    def search_code(
+        self, query: str, path: str = ".", file_glob: str | None = None, *, max_chars: int = 6000
+    ) -> tuple[str, int]:
+        return self._search_workspace(path, file_glob, query, max_chars)
+
+    def _search_workspace(self, path: str, pattern: str | None, query: str | None, max_chars: int) -> tuple[str, int]:
+        if not path.strip() or "\x00" in path:
+            return "Error: invalid repository path", 1
+        payload = json.dumps({"pattern": pattern, "query": query, "max_chars": max_chars}).encode()
+        try:
+            proc = self._exec(self._python_command(_SEARCH_WORKSPACE, path), stdin=payload, timeout=30)
+        except subprocess.TimeoutExpired:
+            return "Error: search timed out", _EXIT_TIMEOUT
+        except OSError as exc:
+            return f"Error: {exc}"[:max_chars], 1
+        if proc.returncode:
+            detail = proc.stderr.decode(errors="replace").strip()
+            return f"Error: {detail or f'search exited with status {proc.returncode}'}"[:max_chars], proc.returncode
+        return proc.stdout.decode(errors="replace").strip(), 0
+
     def read_file(
-        self, path: str, start_line: int = 1, end_line: int = 120, *, max_chars: int = 6000
+        self, path: str, start_line: int = 1, end_line: int | None = None, *, max_chars: int = 6000
     ) -> tuple[str, int]:
         """Read a bounded, numbered range from a repository file."""
         try:
@@ -221,13 +295,14 @@ class ContainerSandbox:
             if not exists:
                 raise ValueError(f"file not found: {relative}")
             contents = self._run(["cat", "--", target], timeout=30).decode(errors="replace")
+            end_line = start_line + 119 if end_line is None else end_line
             return _numbered_window(contents, relative, start_line, end_line, max_chars), 0
         except subprocess.TimeoutExpired:
             return "Error: reading file timed out", _EXIT_TIMEOUT
         except (ValueError, RuntimeError, OSError) as exc:
             return f"Error: {exc}", 1
 
-    def edit_file(self, path: str, old_str: str, new_str: str) -> tuple[str, int]:
+    def edit_file(self, path: str, old_str: str, new_str: str, *, max_chars: int = 6000) -> tuple[str, int]:
         """Replace one exact match in a source file, or create a file if old_str is empty."""
         try:
             target, relative, exists = self._workspace_file(path)
@@ -243,19 +318,32 @@ class ContainerSandbox:
                 content = self._run(["cat", "--", target], timeout=30).decode("utf-8")
                 content = content.replace("\r\n", "\n").replace("\r", "\n")
             updated, line = _replace_unique(content, relative, old_str, new_str)
-            self._run_python(
+            program = (
                 "import sys\n"
                 "from pathlib import Path\n"
                 "path = Path(sys.argv[1])\n"
                 "updated = sys.stdin.buffer.read()\n"
                 "if path.name.endswith('.py'):\n"
-                "    compile(updated.decode('utf-8'), str(path), 'exec')\n"
+                "    try:\n"
+                "        compile(updated.decode('utf-8'), str(path), 'exec')\n"
+                "    except SyntaxError as exc:\n"
+                "        raise SystemExit(f'SyntaxError at line {exc.lineno}: {exc.msg}') from None\n"
                 "path.parent.mkdir(parents=True, exist_ok=True)\n"
-                "path.write_bytes(updated)",
-                target,
-                stdin=updated.encode("utf-8"),
+                "path.write_bytes(updated)"
             )
-            return f"Updated {relative} around line {line}:", 0
+            proc = self._exec(
+                self._python_command(program, target),
+                stdin=updated.encode("utf-8"),
+                timeout=30,
+            )
+            if proc.returncode:
+                detail = (proc.stderr or proc.stdout).decode(errors="replace").strip()
+                return f"Error: {detail[-500:] or f'exit {proc.returncode}'}", proc.returncode
+            header = f"Updated {relative} around line {line}:"
+            if len(header) >= max_chars - 1:
+                return header[:max_chars], 0
+            snippet = _numbered_window(updated, relative, max(1, line - 10), line + 10, max_chars - len(header) - 1)
+            return f"{header}\n{snippet}", 0
         except subprocess.TimeoutExpired:
             return "Error: editing file timed out", _EXIT_TIMEOUT
         except (ValueError, RuntimeError, OSError) as exc:
@@ -266,7 +354,7 @@ class ContainerSandbox:
         index = f"{self.git_dir}/arbas-step.idx"
         try:
             self._git("read-tree", "HEAD", baseline=True, index=index, timeout=60)
-            self._git("add", "-A", "--", ".", baseline=True, index=index, timeout=60)
+            self._git("add", "-A", "--", *_PATCH_PATHS, baseline=True, index=index, timeout=60)
             tree = self._git("write-tree", baseline=True, index=index, timeout=60).decode().strip()
         finally:
             self._run(["rm", "-f", "--", index], timeout=60)
@@ -289,7 +377,7 @@ class ContainerSandbox:
 
     def capture_patch(self) -> str:
         """Return ``git diff`` against the baseline commit, raising if Git fails."""
-        self._git("add", "--intent-to-add", "--", ".", baseline=True, timeout=60)
+        self._git("add", "--intent-to-add", "--", *_PATCH_PATHS, baseline=True, timeout=60)
         return self._git("-c", "core.fileMode=false", "diff", "HEAD", baseline=True, timeout=60).decode(
             errors="replace"
         )
@@ -311,21 +399,32 @@ class ContainerSandbox:
     def evaluate(self, eval_meta: dict[str, Any], timeout: int, *, f2p_only: bool = True) -> Evaluation:
         fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
         if not fail_to_pass:
-            return Evaluation(resolved=False, reason="no FAIL_TO_PASS in eval meta", timed_out=False)
+            return Evaluation(False, "no FAIL_TO_PASS in eval meta", False, infrastructure_error=True)
         self._restore_harness()
         flags = self._xdist_flag()
-        nodes = " ".join(shlex.quote(node) for node in fail_to_pass + pass_to_pass)
-        output, rc = self.run_bash(
-            f"{self.python} -I -B -c {shlex.quote(_PYTEST_RUNNER)} {shlex.quote(self.root)} "
-            f"--color=no -rA -p no:cacheprovider {flags} {nodes}",
-            timeout,
-        )
-        return _grade(output, rc, fail_to_pass, pass_to_pass, timeout, f2p_only)
+        command = [
+            "exec", self.python, "-I", "-B", "-c", _PYTEST_RUNNER, self.root,
+            "--color=no", "-rA", "-p", "no:cacheprovider", *flags.split(),
+        ]  # fmt: skip
+        try:
+            proc = self._exec(
+                [*self.shell, shlex.join(command)],
+                stdin=json.dumps(fail_to_pass + pass_to_pass).encode(),
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return _grade("", _EXIT_TIMEOUT, fail_to_pass, pass_to_pass, timeout, f2p_only)
+        output = (proc.stdout + proc.stderr).decode(errors="replace")
+        result = _grade(output, proc.returncode, fail_to_pass, pass_to_pass, timeout, f2p_only)
+        if not result.infrastructure_error and _PYTEST_FINISHED.encode() not in proc.stdout:
+            return Evaluation(False, f"pytest did not finish (exit {proc.returncode})", False, True)
+        return result
 
 
 # Passed via `python -I -B -c` because stock SWE-smith containers have no bind mounts or custom packages:
 # imports installed `pytest` before adding `/testbed` to `sys.path` so agent edits cannot shadow `pytest`.
-_PYTEST_RUNNER = """import shlex
+_PYTEST_RUNNER = """import json
+import shlex
 import sys
 import pytest
 
@@ -336,7 +435,10 @@ def pytest_xdist_setupnodes(specs):
     for spec in specs:
         spec.python = shlex.quote(sys.executable) + " -I -B"
 
-raise SystemExit(pytest.main(sys.argv[1:], plugins=[sys.modules[__name__]]))
+nodes = json.load(sys.stdin)
+exit_code = pytest.main([*sys.argv[1:], *nodes], plugins=[sys.modules[__name__]])
+print("ARBas: pytest finished", flush=True)
+raise SystemExit(exit_code)
 """
 
 # The worker owns the pipe. When it exits, even via SIGKILL, the script sees EOF and removes its container.
@@ -422,29 +524,28 @@ class Evaluation(NamedTuple):
     resolved: bool
     reason: str
     timed_out: bool
-    partial_reward: float = 0.0
+    infrastructure_error: bool = False
 
 
 def _grade(
     output: str, rc: int, fail_to_pass: list[str], pass_to_pass: list[str], timeout: int, f2p_only: bool
 ) -> Evaluation:
-    timed_out = rc == _EXIT_TIMEOUT
+    if rc == _EXIT_TIMEOUT:
+        return Evaluation(False, f"EVAL TIMEOUT after {timeout}s", True, True)
     statuses = parse_test_statuses(output)
+    if rc not in (0, 1):
+        # A broken source import can make a selected node uncollectable (exit 2 or 4).
+        collection_failed = rc in (2, 4) and any(
+            statuses.get(node.split("::", 1)[0]) == "ERROR" for node in fail_to_pass + pass_to_pass
+        )
+        if not collection_failed:
+            return Evaluation(False, f"pytest execution failed (exit {rc})", False, True)
     f2p_pass = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in fail_to_pass)
     p2p_ok = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in pass_to_pass)
     resolved = rc == 0 and f2p_pass == len(fail_to_pass) and p2p_ok == len(pass_to_pass)
-    partial_reward = float(resolved)
-    if rc == 1 and p2p_ok == len(pass_to_pass):
-        f2p_failed = sum(statuses.get(test) == "FAILED" for test in fail_to_pass)
-        if f2p_failed and f2p_pass + f2p_failed == len(fail_to_pass):
-            partial_reward = f2p_pass / len(fail_to_pass)
-    prefix = f"EVAL TIMEOUT after {timeout}s — " if timed_out else ""
     suffix = " (f2p_only)" if f2p_only else ""
-    reason = (
-        f"{prefix}FAIL_TO_PASS {f2p_pass}/{len(fail_to_pass)} passed, "
-        f"PASS_TO_PASS {p2p_ok}/{len(pass_to_pass)} ok{suffix}"
-    )
-    return Evaluation(resolved, reason, timed_out, partial_reward)
+    reason = f"FAIL_TO_PASS {f2p_pass}/{len(fail_to_pass)} passed, PASS_TO_PASS {p2p_ok}/{len(pass_to_pass)} ok{suffix}"
+    return Evaluation(resolved, reason, False)
 
 
 def _is_protected(path: str) -> bool:

@@ -126,11 +126,12 @@ async def enqueue_rollouts(body: list[RolloutCreate]) -> list[Rollout]:
 async def list_rollouts(
     state_in: Annotated[list[RolloutState], Query()],
     limit: int = 500,
+    include_input: bool = True,
 ) -> list[Rollout]:
     """List rollouts by lifecycle states."""
     states = set(state_in)
-    matches = [rollout for rollout in _rollouts.values() if rollout.status.state in states]
-    return matches[:limit]
+    matches = [rollout for rollout in _rollouts.values() if rollout.status.state in states][:limit]
+    return matches if include_input else [rollout.model_copy(update={"input": None}) for rollout in matches]
 
 
 def _data_id_of(rollout: Rollout) -> str:
@@ -193,11 +194,14 @@ async def patch_rollout(rollout_id: str, body: RolloutPatch) -> Rollout:
         if new_state not in VALID_TRANSITIONS[rollout.status.state]:
             raise _invalid_transition(rollout_id, rollout.status.state, str(new_state))
 
+    now = time.time()
+    if updates.get("state") == RolloutState.RUNNING and rollout.status.running_at is None:
+        updates["running_at"] = now
     updated_status = rollout.status.model_copy(
         update={
             **updates,
             "version": rollout.status.version + 1,
-            "updated_at": time.time(),
+            "updated_at": now,
         }
     )
 

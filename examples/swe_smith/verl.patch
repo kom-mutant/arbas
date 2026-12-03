@@ -18,7 +18,7 @@
 +++ b/verl/version/version
 @@ -1 +1 @@
 -0.8.0
-+0.8.0+arbas.2
++0.8.0+arbas.4
 --- a/verl/workers/rollout/vllm_rollout/vllm_rollout.py
 +++ b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
 @@ -103,3 +103,2 @@
@@ -44,3 +44,49 @@
 -        return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{self.local_rank}.sock"
 +        ipc_dir = os.environ.get("VERL_WEIGHT_TRANSFER_IPC_DIR", "/tmp")
 +        return f"ipc://{ipc_dir}/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{self.local_rank}.sock"
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -890,8 +890,18 @@
+
+             if quantization == "fp8":
+-                # Ignore MoE router layers for FP8 quantization
+-                all_mlp_gate_layers = []
+-                for layer in range(self.model_config.hf_config.num_hidden_layers):
+-                    all_mlp_gate_layers.append(f"model.layers.{layer}.mlp.gate")
++                hf_config = self.model_config.hf_config
++                text_config = getattr(hf_config, "text_config", hf_config)
++                num_hidden_layers = getattr(hf_config, "num_hidden_layers", None) or text_config.num_hidden_layers
++                layer_prefix = "model.layers"
++                ignored_layers = []
++                if hf_config.model_type in ("qwen3_5", "qwen3_5_moe"):
++                    layer_prefix = "language_model.model.layers"
++                    # The merged A/B projection is too narrow for FP8 blocks.
++                    ignored_layers.extend(
++                        f"{layer_prefix}.{layer}.linear_attn.in_proj_ba"
++                        for layer, layer_type in enumerate(text_config.layer_types)
++                        if layer_type == "linear_attention"
++                    )
++                ignored_layers.extend(f"{layer_prefix}.{layer}.mlp.gate" for layer in range(num_hidden_layers))
+
+                 FP8_BLOCK_QUANT_KWARGS = {
+@@ -900,5 +900,5 @@
+                     "quant_method": "fp8",
+                     "weight_block_size": [128, 128],
+-                    "ignored_layers": all_mlp_gate_layers,
++                    "ignored_layers": ignored_layers,
+                 }
+                 hf_overrides["quantization_config"] = dict(FP8_BLOCK_QUANT_KWARGS)
+--- a/verl/utils/vllm/vllm_fp8_utils.py
++++ b/verl/utils/vllm/vllm_fp8_utils.py
+@@ -60,4 +60,11 @@
+
+ def get_module_from_param_name(model, name: str):
++    # Inspect the same module that vLLM will target when it loads the weight.
++    mapper = getattr(model, "hf_to_vllm_mapper", None)
++    if mapper is not None:
++        mapped_names = mapper.apply_list([name])
++        if not mapped_names:
++            return None
++        name = mapped_names[0]
+     # Split the name into parts (e.g., 'layers', '0', 'self_attn', 'q_proj', 'weight')
+     # The module path is all but the last part (the parameter's own name)

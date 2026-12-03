@@ -10,6 +10,7 @@ import random
 import time
 import uuid
 from collections import defaultdict
+from pathlib import Path
 from pprint import pprint
 from typing import Any, TypeVar
 
@@ -33,6 +34,7 @@ from verl.utils.ray_utils import auto_await
 from verl.utils.tracking import Tracking
 
 from agentlightning.client import AgentLightningSyncClient
+from agentlightning.config import redact_secrets
 from agentlightning.hooks import RolloutHooks, load_hooks
 
 from .agl_rollout_manager import (
@@ -42,6 +44,7 @@ from .agl_rollout_manager import (
     CompletedRollout,
     EnqueuedRollout,
 )
+from .grpo_groups import select_grpo_rows
 from .per_rollout_loss import (
     CISPO_PER_ROLLOUT_MEAN_LOSS_MODE,
     PER_ROLLOUT_MEAN_LOSS_MODE,
@@ -49,6 +52,13 @@ from .per_rollout_loss import (
 )
 from .rollout_adapter import RolloutAdapter
 from .rollout_level_advantage import compute_rollout_level_advantage
+from .run_checkpoints import (
+    complete_checkpoints,
+    prune_rollout_traces,
+    publish_checkpoint,
+    read_checkpoint_state,
+    restore_oracle,
+)
 
 log = logging.getLogger(__name__)
 
@@ -141,7 +151,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         return manager_cls(
             agl_base_url=al.agl_base_url,
             agl_key=al.agl_key,
-            model=self.config.actor_rollout_ref.model.path,
+            model=al.get("model_name") or self.config.actor_rollout_ref.model.path,
             step=self.global_steps,
             train_rollout_n=self.config.actor_rollout_ref.rollout.n,
             rollout_timeout_seconds=al.rollout_timeout_seconds,
@@ -149,6 +159,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             local_agent_class=al.local.agent_class,
             local_env_map=al.local.env_map,
             k8s_job_template_path=al.k8s.job_template_path,
+            max_rollout_retries=int(al.get("max_rollout_retries", 0)),
         )
 
     def _rollout_replicas(self) -> list[Any]:
@@ -427,6 +438,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             # [multimodal-patch] RayPPOTrainer stores the processor from entrypoint; forwarding it
             # enables pixel_values + mrope position ids for image-bearing training rows.
             processor=getattr(self, "processor", None),
+            require_valid_trajectory=bool(self.config.agentlightning.get("complete_grpo_groups", False)),
             require_routed_experts=(
                 OmegaConf.select(
                     self.config,
@@ -444,6 +456,18 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             )
             metrics.update(async_rollout_metrics)
             metrics.update(self._rollout_lifecycle_metrics(completed_rollouts))
+            episode_metrics: dict[str, float] = defaultdict(float)
+            for rollout in completed_rollouts:
+                for name, value in rollout.episode_metrics.items():
+                    episode_metrics[name] += value
+            for name, value in episode_metrics.items():
+                metrics[f"rollouts/{name}"] = value
+                if name.endswith("/score_sum"):
+                    prefix = name.removesuffix("/score_sum")
+                    metrics[f"rollouts/{prefix}/mean_score"] = value / episode_metrics[f"{prefix}/judged"]
+                if name.endswith("/reward_sum"):
+                    prefix = name.removesuffix("/reward_sum")
+                    metrics[f"rollouts/{prefix}/mean_reward"] = value / episode_metrics[f"{prefix}/updates"]
         else:
             metrics = rollout_adapter.get_test_metrics(completed_rollouts, global_steps=self.global_steps)
             out = DataProto(batch=None)
@@ -462,7 +486,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         self,
         timing_raw: dict[str, float],
         curr_step_profile: bool,
-    ) -> tuple[dict[str, Any], DataProto] | None:
+    ) -> tuple[dict[str, Any], DataProto | None]:
         metrics: dict[str, Any] = {}
         self._step_start_wall = time.time()
         metrics["timing/step_start_wall"] = self._step_start_wall
@@ -497,6 +521,8 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             raise NotImplementedError("REMAX baseline not yet supported in AgentLightningRayPPOTrainer")
 
         batch = gen_batch_output
+        if len(batch) == 0:
+            return metrics, None
         batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
         if "data_id_list" in batch.non_tensor_batch:
             batch.non_tensor_batch["uid"] = batch.non_tensor_batch["data_id_list"]
@@ -510,6 +536,31 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
         metrics["training/n_sample_collected"] = len(batch)
+        if self.config.agentlightning.get("complete_grpo_groups", False):
+            drop_mask = batch.batch.get("is_drop_mask", torch.zeros(len(batch), dtype=torch.bool))
+            indices, group_metrics = select_grpo_rows(
+                batch.non_tensor_batch["uid"].tolist(),
+                batch.non_tensor_batch["rollout_id_list"].tolist(),
+                batch.batch["token_level_scores"].sum(-1).tolist(),
+                drop_mask.tolist(),
+                rollout_n=rollout_n,
+                minibatch_groups=self.config.actor_rollout_ref.actor.ppo_mini_batch_size,
+                max_updates=self.config.agentlightning.get("max_ppo_update_times"),
+            )
+            metrics.update(group_metrics)
+            batch = batch[indices]
+        else:
+            batch = self._select_transition_rows(batch, metrics, rollout_n)
+        metrics["training/n_sample_trained"] = len(batch)
+        if len(batch) == 0:
+            return metrics, None
+
+        metrics["training/n_group_steps_skipped"] = 0
+        batch.meta_info["global_token_num"] = batch.batch["attention_mask"].sum(-1).tolist()
+        self._update_from_rollouts(batch, metrics, timing_raw, rollout_n)
+        return metrics, batch
+
+    def _select_transition_rows(self, batch: DataProto, metrics: dict[str, Any], rollout_n: int) -> DataProto:
         if "is_drop_mask" in batch.batch:
             keep = (~batch.batch["is_drop_mask"].bool()).nonzero(as_tuple=True)[0].tolist()
             metrics["training/n_sample_dropped/marked"] = len(batch) - len(keep)
@@ -547,11 +598,11 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             batch = batch[keep_indices]  # pyright: ignore[reportAssignmentType]
         metrics["training/n_sample_dropped/same_reward"] = n_dropped_same_reward
         metrics["training/n_sample_dropped/random"] = n_dropped_random
-        metrics["training/n_sample_trained"] = len(batch)
-        if len(batch) == 0:
-            print("WARNING: no trainable batch after drop+floor; skipping this training step.")
-            return None
+        return batch
 
+    def _update_from_rollouts(
+        self, batch: DataProto, metrics: dict[str, Any], timing_raw: dict[str, float], rollout_n: int
+    ) -> None:
         print("AgentLightningRayPPOTrainer: sleeping rollout replicas.")
         self.checkpoint_manager.sleep_replicas()  # pyright: ignore[reportOptionalMemberAccess]
         print("AgentLightningRayPPOTrainer: rollout replicas slept.")
@@ -656,7 +707,56 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
 
         batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
         # Return the batch so fit() can compute throughput after the step timer closes.
-        return metrics, batch
+
+    def _save_checkpoint(self) -> None:
+        keep = int(self.config.agentlightning.get("checkpoint_retention", 0))
+        parent_save = super()._save_checkpoint
+        if not keep:
+            parent_save()
+            return
+        trainer = self.config.trainer
+        root = Path(trainer.default_local_dir)
+        original_dir = trainer.default_local_dir
+
+        def write_trainer(staging: Path) -> None:
+            trainer.default_local_dir = str(staging)
+            try:
+                parent_save()
+            finally:
+                trainer.default_local_dir = original_dir
+
+        oracle_path = self.config.agentlightning.get("oracle_state_path")
+        published = publish_checkpoint(
+            root,
+            self.global_steps,
+            self.epoch,
+            write_trainer,
+            Path(oracle_path) if oracle_path else None,
+            keep=keep,
+        )
+        print(f"Published complete checkpoint: {published}")
+        trace_limit = self.config.agentlightning.get("rollout_trace_limit_gib", 0)
+        prune_rollout_traces(root.parent / "rollouts", int(trace_limit * 1024**3))
+
+    def _load_checkpoint(self):
+        if not self.config.agentlightning.get("checkpoint_retention"):
+            return super()._load_checkpoint()
+        root = Path(self.config.trainer.default_local_dir)
+        checkpoint = next(iter(complete_checkpoints(root)), None)
+        if checkpoint is None and (root / "latest_checkpointed_iteration.txt").exists():
+            raise RuntimeError(f"No complete checkpoint remains under {root}")
+        trainer = self.config.trainer
+        trainer.resume_mode = "resume_path" if checkpoint is not None else "disable"
+        if checkpoint is not None:
+            trainer.resume_from_path = str(checkpoint)
+        result = super()._load_checkpoint()
+        if checkpoint is not None:
+            self.epoch = read_checkpoint_state(checkpoint)["epoch"]
+            if self.global_steps % len(self.train_dataloader) == 0:
+                self.epoch += 1
+        if oracle_path := self.config.agentlightning.get("oracle_state_path"):
+            restore_oracle(checkpoint, Path(oracle_path))
+        return result
 
     def fit(self):
         """Training loop driven by AglRolloutManager for rollouts."""
@@ -665,7 +765,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
             default_backend=self.config.trainer.logger,
-            config=OmegaConf.to_container(self.config, resolve=True),
+            config=redact_secrets(OmegaConf.to_container(self.config, resolve=True)),
         )
 
         self.global_steps = 0
@@ -687,7 +787,8 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
 
         self.global_steps += 1
-        self.epoch += 1
+        self.epoch = max(1, self.epoch)
+        stop_file = self.config.agentlightning.get("stop_file")
         last_val_metrics = None
 
         while True:
@@ -705,17 +806,17 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
 
             with marked_timer("step", timing_raw):
                 result = self._train_step(timing_raw, curr_step_profile)
-            if result is None:
-                print("AgentLightningRayPPOTrainer: train step returned no batch; advancing step.")
-                self.global_steps += 1
-                continue
             metrics, step_batch = result
 
             # Compute timing and throughput after the step timer records its total duration.
-            metrics.update(compute_timing_metrics(batch=step_batch, timing_raw=timing_raw))
-            n_gpus = self.resource_pool_manager.get_n_gpus()
-            if n_gpus > 0 and "step" in timing_raw:
-                metrics.update(compute_throughout_metrics(batch=step_batch, timing_raw=timing_raw, n_gpus=n_gpus))
+            if step_batch is None:
+                metrics["training/n_group_steps_skipped"] = 1
+                metrics.update({f"timing_s/{key}": value for key, value in timing_raw.items()})
+            else:
+                metrics.update(compute_timing_metrics(batch=step_batch, timing_raw=timing_raw))
+                n_gpus = self.resource_pool_manager.get_n_gpus()
+                if n_gpus > 0 and "step" in timing_raw:
+                    metrics.update(compute_throughout_metrics(batch=step_batch, timing_raw=timing_raw, n_gpus=n_gpus))
 
             is_last_step = self.global_steps >= self.total_training_steps
 
@@ -728,15 +829,20 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
                         last_val_metrics = val_metrics
                 metrics.update(val_metrics)
 
-            if self.config.trainer.save_freq > 0 and (
+            stop_requested = bool(stop_file and Path(stop_file).exists())
+            save_periodic = self.config.trainer.save_freq > 0 and (
                 is_last_step or self.global_steps % self.config.trainer.save_freq == 0
-            ):
+            )
+            if stop_requested or save_periodic:
                 with marked_timer("save_checkpoint", timing_raw):
                     self._save_checkpoint()
 
             logger.log(data=metrics, step=self.global_steps)
 
-            if is_last_step:
+            if is_last_step or stop_requested:
+                if stop_requested and not is_last_step:
+                    Path(stop_file).write_text("checkpointed\n")
+                    print(f"Stop requested; persisted training step {self.global_steps}.")
                 pprint(f"Final validation metrics: {last_val_metrics}")
                 progress_bar.close()
                 return
@@ -754,7 +860,9 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             server_addresses = list(self.async_rollout_manager.server_addresses)  # pyright: ignore[reportAttributeAccessIssue]
         assert server_addresses, "_validate called before rollout server addresses are available"
 
-        merged_metrics: dict[str, Any] = {}
+        counts: dict[str, int] = defaultdict(int)
+        sums: dict[str, float] = defaultdict(float)
+        weights: dict[str, int] = defaultdict(int)
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
 
@@ -775,6 +883,19 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
 
             _, val_metrics_step = self._rollout(test_gen_batch, is_train=False)
             for k, v in val_metrics_step.items():
-                merged_metrics[k] = v
+                if k.startswith("val/n_"):
+                    counts[k] += v
+                    continue
+                if k == "val/reward":
+                    count_key = (
+                        "val/n_rollouts_w_reward"
+                        if self.config.agentlightning.get("complete_grpo_groups", False)
+                        else "val/n_rollouts"
+                    )
+                else:
+                    count_key = "val/n_rollouts_w_trace"
+                count = val_metrics_step.get(count_key, 0)
+                sums[k] += v * count
+                weights[k] += count
 
-        return merged_metrics
+        return {**counts, **{key: value / weights[key] for key, value in sums.items() if weights[key]}}

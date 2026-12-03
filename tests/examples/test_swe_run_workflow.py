@@ -48,13 +48,17 @@ def _write_experiment(
     directory: Path, *, max_train_instances: int | None = 1, rollout_overrides: dict | None = None
 ) -> Path:
     cfg = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
-    cfg["agents"]["sandbox"].update(max_workers=8, cpus=1.0, memory="6g")
+    cfg["experiment"].pop("require_dataset_manifest")
+    cfg["trainer"]["logger"] = ["console", "tensorboard"]
+    cfg["agents"]["sandbox"].update(max_workers=8, cpus=1.0, memory="6g", image_cache_gib=0)
     for split in ("train", "val"):
         dataset = CONFIG.parent / f"{split}.jsonl"
         (directory / dataset.name).write_bytes(dataset.read_bytes())
         cfg["data"][f"{split}_files"] = dataset.name
     if max_train_instances is not None:
         cfg["data"]["max_train_instances"] = max_train_instances
+    else:
+        cfg["data"].pop("max_train_instances")
     if rollout_overrides:
         cfg["actor_rollout_ref"]["rollout"].update(rollout_overrides)
     cfg_path = directory / "experiment.yaml"
@@ -172,9 +176,6 @@ def test_build_config_targets_host_rollout_worker_without_k8s():
     assert cfg.agentlightning.local.agent_class == "examples.swe_smith.hierarchical.run:RolloutWorker"
     assert cfg.agentlightning.k8s.job_template_path is None
     assert dict(cfg.agentlightning.local.env_map) == {
-        "IMAGE_NAME": "input.image_name",
-        "AGL_TASK_INPUT": "input.problem_statement",
-        "AGL_EVAL_META": "input.eval_meta",
         "ARBAS_AGENT_CONFIG": "input.arbas_agent_config",
         "AGL_RUN_NAME": "input.agl_run_name",
         "DATA_ID": "input.data_id",
@@ -491,19 +492,14 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("ARBAS_MACHINE_FILE", raising=False)
     monkeypatch.delenv("AGL_KEY", raising=False)
-    monkeypatch.delenv("POLZA_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("SUBAGENT_API_KEY", raising=False)
     monkeypatch.delenv("AGL_SERVER_PORT", raising=False)
     monkeypatch.delenv("AGL_MAX_LOCAL_JOBS", raising=False)
     monkeypatch.setenv("AGL_OUTPUT_DIR", str(runs_dir))
     monkeypatch.setenv("AGL_TMPDIR", str(tmp_path))
 
-    config = tmp_path / "smoke.yaml"
-    config.write_text(
-        f"base: {CONFIG}\ndata:\n  max_train_instances: 1\n"
-        "agents:\n  sandbox:\n    max_workers: 8\n    cpus: 1.0\n    memory: 6g\n",
-        encoding="utf-8",
-    )
+    config = _write_experiment(tmp_path)
 
     events: list[str] = []
     calls: list[dict] = []
@@ -522,15 +518,15 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
     with (
         patch.object(launch, "_resolve_triton_cpath", return_value="/inc"),
         patch.object(launch, "prepare_images", side_effect=fake_prepare),
-        pytest.raises(SystemExit, match="Set POLZA_API_KEY"),
+        pytest.raises(SystemExit, match="Set OPENROUTER_API_KEY"),
     ):
         launch.main(["train", "missing-key", "--config", str(config)])
     assert events == []
 
-    monkeypatch.setenv("POLZA_API_KEY", "polza-local-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-local-key")
     separate_judge_cfg = tmp_path / "separate-judge.yaml"
     separate_judge_cfg.write_text(
-        f"base: {CONFIG}\nagents:\n  judge:\n    base_url: https://judge.example.invalid/v1\n",
+        f"base: {config}\nagents:\n  judge:\n    base_url: https://judge.example.invalid/v1\n",
         encoding="utf-8",
     )
     monkeypatch.delenv("JUDGE_API_KEY", raising=False)
@@ -869,6 +865,72 @@ def test_supervise_training_interrupt_startup_and_cleanup_order(tmp_path, monkey
     assert "trailing-trainer-line" in (tmp_path / "trainer-cleanup.log").read_text(encoding="utf-8")
     assert events[0] == "stop_children"
     assert any(e.startswith("join:") for e in events[1:])
+
+
+@pytest.mark.parametrize(
+    ("worker_status", "checkpointed", "requeue_status"),
+    [(0, True, 0), (0, True, 1), (0, False, 0), (3, True, 0)],
+)
+def test_sbatch_usr1_requeues_only_after_checkpointed_training_exit(
+    tmp_path, worker_status, checkpointed, requeue_status
+):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _executable(
+        bin_dir / "srun",
+        'test "$OMP_NUM_THREADS" = 1\n'
+        'test "$OPENBLAS_NUM_THREADS" = 1\n'
+        'test "$MKL_NUM_THREADS" = 1\n'
+        'test "$TOKENIZERS_PARALLELISM" = false\n'
+        'touch "$MOCK_READY"\n'
+        'while test ! -e "$ARBAS_STOP_FILE"; do sleep 0.02; done\n'
+        'if test "$MOCK_CHECKPOINTED" = 1; then printf "checkpointed\\n" > "$ARBAS_STOP_FILE"; fi\n'
+        'printf "worker finished\\n" >> "$MOCK_EVENTS"\n'
+        'exit "$MOCK_WORKER_STATUS"',
+    )
+    _executable(bin_dir / "scontrol", 'printf "%s\\n" "$*" >> "$MOCK_EVENTS"\nexit "$MOCK_REQUEUE_STATUS"')
+    ready, events = tmp_path / "ready", tmp_path / "events"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SLURM_SUBMIT_DIR": str(tmp_path),
+        "SLURM_CACHE_DIR": str(tmp_path / "cache"),
+        "SLURM_JOB_SCRATCH": str(tmp_path),
+        "SLURM_JOB_ID": "1234",
+        "MOCK_READY": str(ready),
+        "MOCK_EVENTS": str(events),
+        "MOCK_WORKER_STATUS": str(worker_status),
+        "MOCK_CHECKPOINTED": str(int(checkpointed)),
+        "MOCK_REQUEUE_STATUS": str(requeue_status),
+        "OMP_NUM_THREADS": "8",
+        "OPENBLAS_NUM_THREADS": "8",
+        "MKL_NUM_THREADS": "8",
+        "TOKENIZERS_PARALLELISM": "true",
+    }
+    with subprocess.Popen(
+        ["bash", str(CONFIG.parent / "train.sbatch"), str(tmp_path / "run"), "--agent-mode", "single"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists()
+            process.send_signal(signal.SIGUSR1)
+            _, stderr = process.communicate(timeout=5)
+            assert process.returncode == worker_status, stderr
+            if requeue_status:
+                assert str((tmp_path / "run" / "checkpoints").resolve()) in stderr
+                assert "Resubmit the same sbatch command to resume" in stderr
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+    expected = ["worker finished"] + (["requeue 1234"] if worker_status == 0 and checkpointed else [])
+    assert events.read_text().splitlines() == expected
 
 
 def test_prepare_run_error_paths(tmp_path):

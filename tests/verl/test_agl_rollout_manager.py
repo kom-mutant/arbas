@@ -287,17 +287,18 @@ def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypat
         def __init__(self) -> None:
             self._poll_interval_seconds = 0.0
             self._hooks = None
-            self.states = [
-                state_rollout("r1", RolloutState.RUNNING),
-                state_rollout("r1", RolloutState.RUNNING),
-                state_rollout("r1", RolloutState.SUCCEEDED),
-            ]
+            self._max_rollout_retries = 0
+            self.pages = iter([[], [], [], [{"rollout_id": "r1"}]])
+
+        def _terminal_page(self, after):
+            items = next(self.pages)
+            return {"items": items, "next_after": after + len(items), "total_terminal": after + len(items)}
 
         def _create_rollouts(self, data, *, is_train):
             return [EnqueuedRollout(data_id="d1", rollout_id="r1", step=0, sample_idx_in_step=0, enqueue_time=0.0)]
 
         def _get_rollout(self, rollout_id):
-            return self.states.pop(0)
+            return state_rollout(rollout_id, RolloutState.SUCCEEDED)
 
         def _fetch_rollout_events(self, rollout_id):
             return [], []

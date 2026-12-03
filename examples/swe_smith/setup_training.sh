@@ -10,6 +10,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
+if [ "${1:-}" = --verified ]; then
+  uv venv --managed-python --python 3.12 --allow-existing .venv-verified
+  uv pip sync --require-hashes --python .venv-verified/bin/python "$SCRIPT_DIR/verified-requirements.txt"
+  uv pip check --python .venv-verified/bin/python
+  exit
+fi
+
 uv venv --managed-python --python 3.12 --allow-existing .venv
 python=.venv/bin/python
 

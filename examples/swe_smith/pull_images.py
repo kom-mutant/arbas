@@ -3,24 +3,36 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import subprocess
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import gettempdir
 
 from .experiment import distinct_images, experiment_images, load_dataset, load_experiment_config
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
 
 
-def prepare_images(images: Sequence[str], *, pull_missing: bool = True, max_workers: int = 4) -> None:
+def prepare_images(
+    images: Sequence[str], *, pull_missing: bool = True, max_workers: int = 4, cache_bytes: int = 0
+) -> None:
     unique = list(dict.fromkeys(str(image) for image in images))
     if not unique:
         return
     print("Preparing images for the current experiment", flush=True)
+    if cache_bytes:
+        for image in unique:
+            with cached_image(image, cache_bytes):
+                pass
+        return
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         results = list(pool.map(lambda image: prepare_one(image, pull_missing=pull_missing), unique))
     for result in results:
@@ -55,6 +67,82 @@ def prepare_one(image: str, *, pull_missing: bool) -> ImageResult:
     if pulled.returncode != 0:
         return ImageResult(image, "failed", (pulled.stderr or pulled.stdout).strip())
     return ImageResult(image, "pulled")
+
+
+@contextmanager
+def cached_image(image: str, limit: int) -> Iterator[None]:
+    """Lock image preparation through container startup and evict only images pulled here."""
+    if not limit:
+        yield
+        return
+    with cached_images((image,), limit):
+        yield
+
+
+@contextmanager
+def cached_images(images: Sequence[str], limit: int) -> Iterator[None]:
+    """Keep a batch of images available in the daemon until both prediction and grading finish."""
+    if not limit:
+        prepare_images(images)
+        yield
+        return
+
+    required = dict.fromkeys(images)
+    env = _docker_env()
+    data_root = subprocess.check_output(
+        ["docker", "info", "--format", "{{.DockerRootDir}}"], env=env, timeout=20
+    ).strip()
+    root_key = hashlib.sha256(data_root + env.get("DOCKER_HOST", "").encode()).hexdigest()[:16]
+    base = os.environ.get("SLURM_CACHE_DIR") or os.environ.get("XDG_CACHE_HOME") or gettempdir()
+    cache = Path(base) / f"arbas-images-{os.getuid()}-{root_key}"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    index = cache / "index.json"
+    with (cache / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries: dict[str, list[int | float]] = json.loads(index.read_text()) if index.is_file() else {}
+        for image in required:
+            result = prepare_one(image, pull_missing=True)
+            if result.status == "failed":
+                raise RuntimeError(f"Cannot prepare {image}: {result.error}")
+            if image in entries or result.status == "pulled":
+                size = int(
+                    subprocess.check_output(
+                        ["docker", "image", "inspect", "--format", "{{.Size}}", image], env=env, timeout=20
+                    )
+                )
+                entries[image] = [size, time.time()]
+            total = sum(entry[0] for entry in entries.values())
+            for candidate in sorted(entries, key=lambda name: entries[name][1]):
+                if total <= limit:
+                    break
+                if candidate == image:
+                    continue
+                if not image_exists(candidate):
+                    total -= entries.pop(candidate)[0]
+                    continue
+                if candidate in required:
+                    continue
+                active = subprocess.check_output(
+                    ["docker", "ps", "-aq", "--filter", f"ancestor={candidate}"], env=env, timeout=20
+                )
+                if not active:
+                    removed = subprocess.run(
+                        ["docker", "image", "rm", candidate], env=env, capture_output=True, timeout=60
+                    )
+                    if removed.returncode == 0 or not image_exists(candidate):
+                        total -= entries.pop(candidate)[0]
+            if total > limit and result.status == "pulled":
+                removed = subprocess.run(["docker", "image", "rm", image], env=env, capture_output=True, timeout=60)
+                if removed.returncode == 0:
+                    entries.pop(image, None)
+            temporary = index.with_suffix(".tmp")
+            temporary.write_text(json.dumps(entries))
+            temporary.replace(index)
+            if total > limit:
+                raise RuntimeError(f"Docker cache exceeds {limit / 1024**3:.1f} GiB; cannot prepare {image}")
+            if result.status == "pulled":
+                print(f"PULLED {image}", flush=True)
+        yield
 
 
 def main() -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -31,7 +33,7 @@ log = logging.getLogger(__name__)
 _EVENT_TIMEOUT_S = 15.0
 _EVENT_MAX_ATTEMPTS = 4
 _JUDGE_CONCURRENCY = 4
-_JUDGE_EVIDENCE_CHAR_CAP = 8000
+_JUDGE_EVIDENCE_CHAR_CAP = 3000
 
 
 class RolloutWorker:
@@ -51,26 +53,41 @@ def main(sandbox: ContainerSandbox | None = None) -> None:
         _run_episode(run_dir, job_name, output_dir, sandbox)
 
 
+def _load_rollout_input() -> dict[str, Any]:
+    if url := os.environ.get("AGL_ROLLOUT_URL"):
+        response = httpx.get(
+            url,
+            headers={"Authorization": f"Bearer {os.environ['AGL_KEY']}"},
+            timeout=_EVENT_TIMEOUT_S,
+        )
+        response.raise_for_status()
+        return response.json()["rollout"]["input"]
+    return {
+        "problem_statement": os.environ["AGL_TASK_INPUT"],
+        "eval_meta": os.environ["AGL_EVAL_META"],
+        "image_name": os.environ.get("IMAGE_NAME"),
+    }
+
+
 def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: ContainerSandbox | None) -> None:
     started = time.perf_counter()
     started_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
 
-    problem = os.environ.get("AGL_TASK_INPUT", "").strip()
+    task = _load_rollout_input()
+    problem = task["problem_statement"].strip()
     if not problem:
-        raise SystemExit("AGL_TASK_INPUT (problem statement) not set")
-    raw_eval_meta = os.environ.get("AGL_EVAL_META", "").strip()
-    if not raw_eval_meta:
-        raise SystemExit("AGL_EVAL_META not set")
-    eval_meta = json.loads(raw_eval_meta)
+        raise ValueError("The rollout is missing its problem statement")
+    eval_meta = json.loads(task["eval_meta"])
     instance_id = eval_meta.get("instance_id", "")
     if not instance_id:
-        raise SystemExit("AGL_EVAL_META missing instance_id")
+        raise ValueError("Test metadata is missing instance_id")
 
     config = load_config()
     oracle_cfg = config.oracle
-    judge_address = judge_connection(config) if oracle_cfg.models and oracle_cfg.feedback == "semantic" else None
-    router = ModelRouter(config, run_dir=run_dir) if oracle_cfg.models else None
-    fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=config.sandbox.f2p_only)
+    router = ModelRouter(config, run_dir=run_dir) if config.agent_mode == "hierarchical" and oracle_cfg.models else None
+    judge_address = judge_connection(config) if router and oracle_cfg.feedback == "semantic" else None
+    f2p_only = config.mode == "train" and config.sandbox.f2p_only
+    fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
 
     swarm: SwarmResult | None = None
     outcome = EpisodeOutcome(
@@ -85,12 +102,13 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
         nullcontext(sandbox)
         if sandbox is not None
         else ContainerSandbox(
-            os.environ["IMAGE_NAME"],
+            task["image_name"],
             job_name,
             run_dir=run_dir,
             cpus=config.sandbox.cpus,
             memory=config.sandbox.memory,
             ttl_seconds=max(config.sandbox.eval_timeout + 3600, 7200),
+            image_cache_gib=config.sandbox.image_cache_gib,
         )
     )
 
@@ -105,18 +123,30 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
             outcome.submitted = swarm.orchestrator.status == "completed"
             outcome.turns = swarm.orchestrator.steps_taken
             outcome.max_prompt_tokens = swarm.orchestrator.usage.max_prompt_tokens
+            failed = next(
+                (agent for agent in [swarm.orchestrator, *swarm.assignments] if agent.infrastructure_error),
+                None,
+            )
+            if failed is not None:
+                raise RuntimeError(f"Model request failed for {failed.agent_name}: {failed.error}")
 
             try:
                 outcome.patch = box.capture_patch()
             except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
                 outcome.patch_error = str(exc)
-                log.error("patch capture failed: %s", exc)
+                raise
 
             eval_started = time.perf_counter()
-            outcome.evaluation = box.evaluate(eval_meta, config.sandbox.eval_timeout, f2p_only=config.sandbox.f2p_only)
+            outcome.evaluation = box.evaluate(eval_meta, config.sandbox.eval_timeout, f2p_only=f2p_only)
             outcome.timings_s["evaluation"] = time.perf_counter() - eval_started
+            if outcome.evaluation.infrastructure_error:
+                raise RuntimeError(outcome.evaluation.reason)
 
-        outcome.reward = training_reward(outcome.evaluation, swarm.orchestrator, config)
+        subagent_tokens = sum(agent.usage.total_tokens for agent in swarm.assignments)
+        outcome.reward = training_reward(outcome.evaluation, swarm.orchestrator, config, subagent_tokens)
+        outcome.reward_published = publish_outcome(outcome)
+        if os.environ.get("AGL_ROLLOUT_URL") and not outcome.reward_published:
+            raise RuntimeError("The gateway did not accept the episode reward")
 
         scores: list[float | None] = []
         if judge_address is not None and swarm.assignments:
@@ -130,13 +160,19 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
                 outcome.judged_assignments,
                 outcome.timings_s["judge"],
             )
-        if router is not None:
-            if oracle_cfg.feedback == "episode":
-                scores = [float(outcome.evaluation.resolved)] * len(swarm.assignments)
-            router.feedback(scores, swarm.assignments)
+        if router is not None and oracle_cfg.feedback == "episode":
+            scores = [float(outcome.evaluation.resolved)] * len(swarm.assignments)
+        if router is not None and outcome.reward_published:
+            router.feedback(scores, swarm.assignments, resolved=outcome.evaluation.resolved)
+    except Exception as exc:
+        outcome.infrastructure_error = str(exc)
+        raise
     finally:
         outcome.timings_s["rollout_wall"] = time.perf_counter() - started
-        outcome.reward_published = publish_outcome(outcome)
+        if router is not None:
+            router.release()
+        if os.environ.get("AGL_ROLLOUT_URL"):
+            post_event("episode_metrics", rollout_metrics(outcome, swarm, router))
         log.info(
             "done: mode=%s submitted=%s patch=%s patch_error=%s reward=%s published=%s turns=%d reason=%s",
             outcome.mode,
@@ -153,13 +189,16 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
 
 def _solve(problem: str, config: Config, box: ContainerSandbox, router: ModelRouter | None) -> SwarmResult:
     timeout = config.sandbox.api_timeout
+    subagent_connection = (
+        nullcontext(None)
+        if config.agent_mode == "single"
+        else OpenAI(base_url=config.subagent.base_url, api_key=config.subagent_api_key, timeout=timeout, max_retries=3)
+    )
     with (
         OpenAI(
             base_url=config.orchestrator_base_url, api_key=config.orchestrator_api_key, timeout=timeout, max_retries=3
         ) as client,
-        OpenAI(
-            base_url=config.subagent.base_url, api_key=config.subagent_api_key, timeout=timeout, max_retries=3
-        ) as subagent_client,
+        subagent_connection as subagent_client,
     ):
         return Orchestrator(config, client, subagent_client, box, router=router).run(problem)
 
@@ -175,6 +214,7 @@ class EpisodeOutcome:
     submitted: bool = False
     patch: str | None = None
     patch_error: str | None = None
+    infrastructure_error: str | None = None
     evaluation: Evaluation | None = None
     reward: float | None = None
     reward_published: bool = False
@@ -247,11 +287,11 @@ def judge_connection(config: Config) -> tuple[str, str]:
     return config.subagent.base_url, config.judge_api_key or config.subagent_api_key
 
 
-def _truncate_for_judge(text: str | None, label: str) -> str | None:
-    if text is None or len(text) <= _JUDGE_EVIDENCE_CHAR_CAP:
+def _truncate_for_judge(text: str | None, label: str, limit: int = _JUDGE_EVIDENCE_CHAR_CAP) -> str | None:
+    if text is None or len(text) <= limit:
         return text
     marker = f"\n... [{label} truncated: original length {len(text)} chars] ...\n"
-    budget = _JUDGE_EVIDENCE_CHAR_CAP - len(marker)
+    budget = limit - len(marker)
     head = budget // 2
     tail = budget - head
     return text[:head] + marker + text[-tail:]
@@ -266,10 +306,10 @@ def evaluate_assignment(client: OpenAI, problem: str, result: AssignmentResult, 
     observations = "\n\n".join(m["content"] for m in result.messages if m["role"] == "tool")
     evidence = {
         "original_issue": problem,
+        "profile": result.profile,
         "assignment": result.assignment.prompt,
         "context": result.assignment.context,
-        "worker_instructions": "\n".join(m["content"] for m in result.messages if m["role"] == "system"),
-        "report": result.summary,
+        "report": _truncate_for_judge(result.summary, "report", 1200),
         "command_observations": _truncate_for_judge(observations, "command_observations"),
         "step_patch": _truncate_for_judge(result.step_patch, "step_patch"),
         "status": result.status,
@@ -280,12 +320,12 @@ def evaluate_assignment(client: OpenAI, problem: str, result: AssignmentResult, 
         response = client.chat.completions.create(
             messages=[
                 {"role": "system", "content": JUDGE_PROMPT},
-                {"role": "user", "content": json.dumps(evidence, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))},
             ],
             response_format={"type": "json_object"},
-            **settings.request_kwargs(),
+            **settings.request_kwargs(base_url=str(client.base_url)),
         )
-        judgment.usage.add(response.usage)
+        judgment.usage.add(response.usage, config.openrouter_prices.get(settings.model))
         choice = response.choices[0]
         judgment.response = choice.message.content or ""
         if choice.finish_reason != "stop" or choice.message.tool_calls:
@@ -332,33 +372,22 @@ def judge_assignments(
     return scores
 
 
-def training_reward(evaluation: Evaluation, result: AgentRunResult, config: Config) -> float:
-    """Compute scalar RL reward: optional partial F2P credit, minus turn and prompt-bloat penalties on solved tasks."""
+def training_reward(evaluation: Evaluation, result: AgentRunResult, config: Config, subagent_tokens: int = 0) -> float:
+    """Reduce the reward of solved tasks by the cost of obtaining the patch."""
     binary_reward = float(evaluation.resolved)
-    if config.mode != "train":
+    if not evaluation.resolved or config.mode != "train":
         return binary_reward
     cfg = config.reward
-    reward = evaluation.partial_reward if cfg.partial_credit else binary_reward
-    if not evaluation.resolved:
-        return reward
-
-    if result.steps_taken > cfg.len_pen_t0:
-        turn_frac = min(
-            (result.steps_taken - cfg.len_pen_t0) / max(1, config.orchestrator.max_turns - cfg.len_pen_t0),
-            1.0,
-        )
-        reward = 1.0 - cfg.len_pen_lambda * turn_frac
-
+    max_turns = config.single_max_turns if config.agent_mode == "single" else config.orchestrator.max_turns
+    turn_frac = min(max(0, result.steps_taken - cfg.len_pen_t0) / max(1, max_turns - cfg.len_pen_t0), 1.0)
     max_prompt = result.usage.max_prompt_tokens
-    if max_prompt >= cfg.prompt_pen_hard_cap:
-        log.warning("max_prompt_tokens=%d >= hard_cap=%d (context near budget)", max_prompt, cfg.prompt_pen_hard_cap)
-    if max_prompt > cfg.prompt_pen_soft_start:
-        prompt_frac = min(
-            (max_prompt - cfg.prompt_pen_soft_start) / max(1, cfg.prompt_pen_hard_cap - cfg.prompt_pen_soft_start),
-            1.0,
-        )
-        reward -= cfg.prompt_pen_max * prompt_frac
-    return reward
+    prompt_frac = min(
+        max(0, max_prompt - cfg.prompt_pen_soft_start) / (cfg.prompt_pen_hard_cap - cfg.prompt_pen_soft_start),
+        1.0,
+    )
+    subagent_frac = min(subagent_tokens / cfg.subagent_token_ref, 1.0)
+    penalty = cfg.len_pen_lambda * turn_frac + cfg.prompt_pen_max * prompt_frac + cfg.subagent_pen_max * subagent_frac
+    return 1.0 - min(penalty, 0.9)
 
 
 def publish_outcome(outcome: EpisodeOutcome) -> bool:
@@ -366,7 +395,7 @@ def publish_outcome(outcome: EpisodeOutcome) -> bool:
         return False
     base = {"instance_id": outcome.instance_id, "repo": outcome.repo}
     patch_text = outcome.patch or ""
-    post_event(
+    if not post_event(
         "agent_output",
         {
             **base,
@@ -375,7 +404,9 @@ def publish_outcome(outcome: EpisodeOutcome) -> bool:
             "patch_error": outcome.patch_error,
             "submitted": outcome.submitted,
         },
-    )
+        retry=True,
+    ):
+        return False
     delivered = post_event(
         "reward",
         {
@@ -394,6 +425,41 @@ def publish_outcome(outcome: EpisodeOutcome) -> bool:
     return bool(delivered)
 
 
+def rollout_metrics(outcome: EpisodeOutcome, swarm: SwarmResult | None, router: ModelRouter | None) -> dict[str, float]:
+    metrics: dict[str, float] = defaultdict(float)
+    for name, elapsed in outcome.timings_s.items():
+        metrics[f"episode_seconds/{name}"] = elapsed
+    metrics["episodes"] = 1
+    metrics["infrastructure_failures"] = float(outcome.infrastructure_error is not None)
+    if swarm is None:
+        return dict(metrics)
+
+    usages = [("policy", swarm.orchestrator.model, swarm.orchestrator.usage, swarm.orchestrator.steps_taken)]
+    for assignment in swarm.assignments:
+        usages.append(("subagent", assignment.model, assignment.usage, assignment.steps_taken))
+        if assignment.judgment is not None:
+            usages.append(("judge", assignment.judgment.model, assignment.judgment.usage, 1))
+    for role, model, usage, calls in usages:
+        for key in (role, f"{role}/{model}"):
+            metrics[f"usage/{key}/calls"] += calls
+            metrics[f"usage/{key}/prompt_tokens"] += usage.prompt_tokens
+            metrics[f"usage/{key}/completion_tokens"] += usage.completion_tokens
+            metrics[f"usage/{key}/usd"] += usage.cost_usd
+            metrics[f"usage/{key}/estimated_cost_assignments"] += usage.cost_estimated
+    metrics["assignments"] = len(swarm.assignments)
+    if router is not None:
+        for _, decision in router.choices:
+            model = decision["model"]
+            metrics[f"oracle/{model}/selections"] += 1
+            if decision.get("score") is not None:
+                metrics[f"oracle/{model}/judged"] += 1
+                metrics[f"oracle/{model}/score_sum"] += decision["score"]
+            if decision.get("learned"):
+                metrics[f"oracle/{model}/updates"] += 1
+                metrics[f"oracle/{model}/reward_sum"] += decision["reward"]
+    return dict(metrics)
+
+
 def write_episode_file(
     output_dir: Path,
     outcome: EpisodeOutcome,
@@ -401,9 +467,11 @@ def write_episode_file(
     swarm: SwarmResult | None,
     router: ModelRouter | None,
 ) -> Path:
-    output_path = output_dir / (outcome.instance_id.replace("/", "__") + ".json")
+    suffix = ".json.gz" if config.sandbox.compress_traces else ".json"
+    output_path = output_dir / (outcome.instance_id.replace("/", "__") + suffix)
     metrics = outcome.metrics()
     metrics["assignment_count"] = len(swarm.assignments) if swarm is not None else 0
+    metrics["economy"] = rollout_metrics(outcome, swarm, router)
     payload: dict[str, Any] = {
         **metrics,
         "patch": outcome.patch,
@@ -413,7 +481,13 @@ def write_episode_file(
         payload.update(swarm.model_dump(mode="json"))
     if router is not None:
         payload["oracle"] = router.report()
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary = output_path.with_suffix(".tmp")
+    if config.sandbox.compress_traces:
+        with gzip.open(temporary, "wt", encoding="utf-8", compresslevel=3) as file:
+            json.dump(payload, file, ensure_ascii=False)
+    else:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(output_path)
     log.info("saved episode: %s (rollout_wall=%.2fs)", output_path, outcome.timings_s["rollout_wall"])
     log.info("episode_metrics=%s", json.dumps(metrics, ensure_ascii=False))
     return output_path

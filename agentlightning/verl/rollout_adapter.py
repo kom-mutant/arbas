@@ -388,6 +388,7 @@ class RolloutAdapter:
         tokenizer: Any | None = None,
         processor: Any | None = None,  # [multimodal-patch] HF processor; None keeps text-only behavior
         require_routed_experts: bool = False,
+        require_valid_trajectory: bool = False,
     ) -> None:
         self.max_prompt_length = max_prompt_length
         self.max_response_length = max_response_length
@@ -399,6 +400,7 @@ class RolloutAdapter:
         self.tokenizer = tokenizer
         self.processor = processor  # [multimodal-patch]
         self.require_routed_experts = require_routed_experts
+        self.require_valid_trajectory = require_valid_trajectory
 
     def get_train_data_batch(
         self,
@@ -483,9 +485,15 @@ class RolloutAdapter:
                 if response_log_probs is not None:
                     response_log_probs = response_log_probs[:response_limit]
                 n_trunc_sample_because_of_response += 1
+                is_drop |= self.require_valid_trajectory
 
             if response_log_probs is not None and len(response_log_probs) != len(response_ids):
                 response_log_probs = None
+            if self.require_valid_trajectory and (
+                response_log_probs is None or not np.isfinite(response_log_probs).all()
+            ):
+                is_drop = True
+                response_log_probs = [0.0] * len(response_ids)
 
             train_token_count = sum(response_mask) if response_mask is not None else len(response_ids)
             if train_token_count == 0:
@@ -526,6 +534,10 @@ class RolloutAdapter:
                 turn_index_list.append(turn_index)
 
         for rollout in sorted_rollouts:
+            if self.require_valid_trajectory and (
+                rollout.final_reward is None or not np.isfinite(rollout.final_reward)
+            ):
+                continue
             final_reward = self._fillna_reward(rollout)
             final_rewards.append(final_reward)
             if rollout.final_reward is not None:
@@ -660,17 +672,26 @@ class RolloutAdapter:
                 if merged_group_count > 1:
                     unmerged_count += 1
 
-        rollout_trajectory_records = _build_compact_rollout_trajectory_records(
-            sorted_rollouts,
-            tokenizer=self.tokenizer,
-            reward_fillna_value=self.reward_fillna_value,
-            limit=_ROLLOUT_TRAJECTORY_WANDB_LIMIT,
-        )
-        _upload_trace_merge_mismatches_to_wandb(merge_mismatch_rows, global_steps)
-        _upload_compact_rollout_trajectories_to_wandb(rollout_trajectory_records, global_steps)
+        if not self.require_valid_trajectory:
+            rollout_trajectory_records = _build_compact_rollout_trajectory_records(
+                sorted_rollouts,
+                tokenizer=self.tokenizer,
+                reward_fillna_value=self.reward_fillna_value,
+                limit=_ROLLOUT_TRAJECTORY_WANDB_LIMIT,
+            )
+            _upload_trace_merge_mismatches_to_wandb(merge_mismatch_rows, global_steps)
+            _upload_compact_rollout_trajectories_to_wandb(rollout_trajectory_records, global_steps)
 
         n_sample = len(input_ids_list)
         if n_sample == 0:
+            if self.require_valid_trajectory:
+                return DataProto(batch=None), {
+                    "training/n_sample": 0,
+                    "training/n_rollouts": len(sorted_rollouts),
+                    "training/n_rollouts_w_reward": sample_with_reward_count,
+                    "training/n_unmerged_rollouts": unmerged_count,
+                    "training/n_trace_merge_mismatch_rows": len(merge_mismatch_rows),
+                }
             raise RuntimeError("get_train_data_batch emitted zero training rows.")
 
         batch_input_ids = torch.LongTensor(input_ids_list).to(self.device)
@@ -876,32 +897,37 @@ class RolloutAdapter:
             sample_stat_list.append(sample_stat)
 
         stats_w_trace = [stat for stat in sample_stat_list if "total_response_length" in stat]
-        if not stats_w_trace:
+        if not stats_w_trace and not self.require_valid_trajectory:
             raise RuntimeError("get_test_metrics received zero completed rollouts with trace.")
 
-        validation_trajectory_records = _build_compact_rollout_trajectory_records(
-            completed_rollouts,
-            tokenizer=self.tokenizer,
-            reward_fillna_value=self.reward_fillna_value,
-        )
-        _upload_compact_rollout_trajectories_to_wandb(
-            validation_trajectory_records,
-            global_steps,
-            is_validation=True,
-        )
+        if not self.require_valid_trajectory:
+            validation_trajectory_records = _build_compact_rollout_trajectory_records(
+                completed_rollouts,
+                tokenizer=self.tokenizer,
+                reward_fillna_value=self.reward_fillna_value,
+            )
+            _upload_compact_rollout_trajectories_to_wandb(
+                validation_trajectory_records,
+                global_steps,
+                is_validation=True,
+            )
+
+        rewards = [
+            stat["reward"] for stat in sample_stat_list if stat["has_reward"] or not self.require_valid_trajectory
+        ]
 
         return {
-            "val/reward": float(np.mean([stat["reward"] for stat in sample_stat_list])),
+            "val/reward": float(np.mean(rewards)) if rewards else 0.0,
             "val/n_rollouts": len(sample_stat_list),
             "val/n_rollouts_w_trace": len(stats_w_trace),
             "val/n_rollouts_w_reward": len([stat for stat in sample_stat_list if stat["has_reward"]]),
             "val/mean_response_length_per_turn": float(
-                np.mean([stat["mean_response_length"] for stat in stats_w_trace])
+                np.mean([stat["mean_response_length"] for stat in stats_w_trace]) if stats_w_trace else 0.0
             ),
             "val/mean_total_response_length_per_rollout": float(
-                np.mean([stat["total_response_length"] for stat in stats_w_trace])
+                np.mean([stat["total_response_length"] for stat in stats_w_trace]) if stats_w_trace else 0.0
             ),
-            "val/turn_count": float(np.mean([stat["turn_count"] for stat in stats_w_trace])),
+            "val/turn_count": float(np.mean([stat["turn_count"] for stat in stats_w_trace])) if stats_w_trace else 0.0,
         }
 
     def _fillna_reward(self, rollout: CompletedRollout) -> float:

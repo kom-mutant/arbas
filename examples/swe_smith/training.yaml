@@ -1,49 +1,62 @@
 experiment:
-  name: swe-smith-4b
+  name: swe-smith-2b
+  model_revision: 15852e8c16360a2fea060d615a32b45270f8a8fc
+  require_dataset_manifest: true
 
 data:
   train_files: train.jsonl
   val_files: val.jsonl
-  max_train_instances: 2
-  train_batch_size: 1
-  max_prompt_length: 16384
-  max_response_length: 16384
+  max_train_instances: 2000
+  train_batch_size: 8
+  max_prompt_length: 8192
+  max_response_length: 24576
+  seed: 0
 
 
 agents:
+  agent_mode: hierarchical
+  single_max_turns: 16
+  openrouter_prices:
+    qwen/qwen3.7-flash: [0.03, 0.13]
+    deepseek/deepseek-v4.1-flash: [0.051, 0.203]
+    minimax/minimax-m3.1-flash: [0.075, 0.30]
+    google/gemma-4-26b-a4b-it: [0.048, 0.173]
   orchestrator:
     model: auto
-    max_turns: 12
+    max_turns: 7
     max_tokens: 4096
     temperature: ${actor_rollout_ref.rollout.temperature}
     reasoning: null
 
   subagent:
-    base_url: https://polza.ai/api/v1
-    api_key_env: POLZA_API_KEY
-    model: qwen/qwen3.5-9b
-    max_steps: 16
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    model: qwen/qwen3.7-flash
+    max_steps: 6
     max_tokens: 4096
     temperature: 0.7
-    reasoning: null
+    reasoning: {effort: low}
 
   oracle:
     models:
-      - google/gemma-4-26b-a4b-it
-      - qwen/qwen3.5-9b
+      - qwen/qwen3.7-flash
+      - deepseek/deepseek-v4.1-flash
+      - minimax/minimax-m3.1-flash
     learn: true
     feedback: semantic
+    alpha_ucb: 0.3
     cost_weight: 0.2
-    cost_ref: 10000
+    cost_ref: 0.003
+    warmup_assignments: 2
     checkpoint: null
     seed: 0
 
   judge:
     base_url: ""
-    model: qwen/qwen3.5-9b
+    model: google/gemma-4-26b-a4b-it
     temperature: 0
     max_tokens: 1024
-    reasoning: null
+    reasoning: {enabled: false}
 
   sandbox:
     max_workers: 4
@@ -53,29 +66,31 @@ agents:
     eval_timeout: 600
     api_timeout: 120
     gateway_wait_s: 600
-    obs_char_cap: 6000
+    obs_char_cap: 3000
     f2p_only: true
+    compress_traces: true
+    image_cache_gib: 120
 
   reward:
-    len_pen_t0: 0
+    len_pen_t0: 4
     len_pen_lambda: 0.1
-    prompt_pen_soft_start: 50000
-    prompt_pen_hard_cap: 64000
+    prompt_pen_soft_start: 16000
+    prompt_pen_hard_cap: 30000
     prompt_pen_max: 0.1
-    partial_credit: true
+    subagent_token_ref: 80000
+    subagent_pen_max: 0.1
 
 
 actor_rollout_ref:
   model:
-    path: Qwen/Qwen3.5-4B
-    lora_rank: 32
-    lora_alpha: 32
-    lora:
-      merge: true
+    path: Qwen/Qwen3.5-2B
+    lora_rank: 0
     use_fused_kernels: true
 
   rollout:
     name: vllm
+    quantization: fp8
+    calculate_log_probs: true
     n: 4
     max_model_len: 32768
     gpu_memory_utilization: 0.45
@@ -94,13 +109,13 @@ actor_rollout_ref:
       update_weights_bucket_megabytes: 4096
 
   actor:
-    ppo_mini_batch_size: ${data.train_batch_size}
+    ppo_mini_batch_size: 2
     ppo_micro_batch_size_per_gpu: 1
     optim:
       lr: 1e-6
     clip_ratio_high: 0.28
     fsdp_config:
-      param_offload: true
+      param_offload: false
       optimizer_offload: false
       entropy_from_logits_with_chunking: true
 
@@ -108,13 +123,17 @@ trainer:
   n_gpus_per_node: 1
   total_epochs: 1
   val_before_train: false
-  save_freq: 1
-  logger: [console, tensorboard]
+  test_freq: -1
+  save_freq: 4
+  logger: [console, wandb]
   project_name: arbas
 
 
 algorithm:
   adv_estimator: grpo
+  norm_adv_by_std_in_grpo: false
+  rollout_correction:
+    rollout_is: token
 
 reward:
   num_workers: 2
@@ -129,7 +148,10 @@ ray_kwargs:
         MAX_JOBS: "2"
 
 agentlightning:
-  max_ppo_update_times: 2
+  checkpoint_retention: 2
+  rollout_trace_limit_gib: 8
+  complete_grpo_groups: true
+  max_rollout_retries: 1
   trace_aggregator:
     trajectory_max_prompt_length: ${data.max_prompt_length}
     trajectory_max_response_length: ${data.max_response_length}

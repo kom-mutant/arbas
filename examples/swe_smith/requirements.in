@@ -1,5 +1,5 @@
 -e .[worker]
-verl==0.8.0+arbas.2
+verl==0.8.0+arbas.4
 
 transformers==5.10.4
 

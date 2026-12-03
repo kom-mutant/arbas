@@ -8,7 +8,9 @@ end-to-end on real git repositories via ``LocalTestSandbox`` (which overrides on
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -383,6 +385,42 @@ def test_setup_erases_history_and_hides_tests(box):
     assert "Clean main" not in subjects
 
 
+def test_verified_sandbox_activates_testbed_for_shell_and_file_tools(tmp_path, monkeypatch):
+    repo = tmp_path / "work"
+    build_task_repo(repo, test_source=TEST_CALC)
+    box = LocalTestSandbox(repo)
+    conda = tmp_path / "miniconda3"
+    (conda / "bin").mkdir(parents=True)
+    testbed_bin = conda / "envs/testbed/bin"
+    testbed_bin.mkdir(parents=True)
+    calls = tmp_path / "python-calls"
+    (conda / "bin/activate").write_text(
+        'conda() { [[ "$*" == "activate testbed" ]] || return 1\n'
+        f'export PATH={shlex.quote(str(testbed_bin))}:"$PATH"\n'
+        "export CONDA_DEFAULT_ENV=testbed\n}\n"
+    )
+    wrapper = testbed_bin / "python"
+    wrapper.write_text(
+        f'#!/bin/bash\necho "$CONDA_DEFAULT_ENV" >> {shlex.quote(str(calls))}\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setattr(
+        sandbox_module,
+        "_ACTIVATE_VERIFIED_ENV",
+        sandbox_module._ACTIVATE_VERIFIED_ENV.replace("/opt/miniconda3", shlex.quote(str(conda))),
+    )
+    monkeypatch.setattr(box, "python", "python")
+
+    box.setup_verified(git(repo, "rev-parse", "main").strip())
+    assert box.run_bash('printf "%s" "$CONDA_DEFAULT_ENV"', 3) == ("testbed", 0)
+    contents, rc = box.read_file("calc.py")
+    assert rc == 0 and "a + b" in contents
+    assert box.edit_file("calc.py", "return a + b", "return a * b")[1] == 0
+    assert calls.read_text().splitlines() == ["testbed"] * 3
+    assert "+    return a * b" in box.capture_patch()
+
+
 def test_capture_patch_is_empty_without_edits_and_raises_on_git_failure(box, tmp_path):
     assert box.capture_patch() == ""
     uninitialized = LocalTestSandbox(tmp_path / "missing-baseline")
@@ -400,6 +438,36 @@ def test_capture_patch_contains_only_agent_edits(box):
     assert "+++ b/new.py" in patch
     assert "test_calc.py" not in patch
     assert ".bak" not in patch
+
+
+def test_test_artifacts_are_excluded_from_baseline_and_patches(box):
+    workdir = workdir_of(box)
+    (workdir / ".gitignore").write_text("!*\n")
+    (workdir / ".coverage").write_text("existing coverage")
+    box._init_baseline()
+
+    baseline, _ = box.snapshot_tree()
+    assert ".coverage" not in box._git("ls-files", baseline=True).decode().splitlines()
+    for name in (
+        "pkg/__pycache__/calc.pyc",
+        "pkg/calc.pyo",
+        ".pytest_cache/cache",
+        ".mypy_cache/cache",
+        ".ruff_cache/cache",
+        "pkg.egg-info/PKG-INFO",
+        ".coverage",
+        "pkg/test.tmp",
+    ):
+        path = workdir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("test artifact")
+    (workdir / "fix.py").write_text("fixed = True\n")
+
+    tree, files = box.snapshot_tree()
+    assert files == ["A\tfix.py"]
+    _, patch = box.diff_trees(baseline, tree)
+    assert patch == box.capture_patch()
+    assert "+fixed = True" in patch
 
 
 def test_read_file_returns_numbered_lines_and_validates_paths(box):
@@ -439,6 +507,10 @@ def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
         "call read_file with start_line=151, end_line=200 to continue]"
     )
 
+    late_out, late_rc = box.read_file("many.py", start_line=200)
+    assert late_rc == 0
+    assert late_out.startswith("[many.py: lines 200-220 of 220]\n")
+
     (workdir / "wide.py").write_text("".join(f"row_{i:02d} = {'x' * 70}\n" for i in range(1, 41)))
     cap_out, cap_rc = box.read_file("wide.py", 1, 40, max_chars=500)
     assert cap_rc == 0
@@ -447,6 +519,46 @@ def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
     assert cap_out.endswith(
         "[Stopped at line 4 of 40 (output limit 500 chars); call read_file with start_line=5, end_line=40 to continue]"
     )
+
+
+def test_search_tools_filter_files_match_literal_text_and_stay_in_workspace(bare):
+    root = workdir_of(bare)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "main.py").write_text("items0\n" + " " * 300 + "items[0]\n")
+    (root / "pkg" / "extra.txt").write_text("items[0]\n")
+    (root / "pkg" / "binary.py").write_bytes(b"items[0]\x00")
+    for folder in (".git", "__pycache__"):
+        (root / folder).mkdir()
+        (root / folder / "ignored.py").write_text("items[0]\n")
+    outside = root.parent / "outside.py"
+    outside.write_text("items[0]\n")
+    (root / "link.py").symlink_to(outside)
+
+    assert bare.find_files("pkg/*.py") == ("pkg/binary.py\npkg/main.py", 0)
+    matches, rc = bare.search_code("items[0]", file_glob="*.py")
+    assert rc == 0
+    assert matches.startswith("pkg/main.py:2: ")
+    assert matches.endswith("items[0]")
+    for scope in ("../outside.py", "link.py", ".git", "__pycache__"):
+        assert bare.find_files("*", scope)[1] == 1
+        assert bare.search_code("items[0]", scope)[1] == 1
+
+
+def test_search_tools_bound_results(bare):
+    root = workdir_of(bare)
+    for i in range(51):
+        (root / f"source_{i:02}.py").write_text("match\n" * 40)
+    paths, rc = bare.find_files("*.py")
+    assert rc == 0
+    assert len(paths.splitlines()) == 51
+    assert paths.endswith("[Results truncated. Narrow the path or pattern.]")
+    matches, rc = bare.search_code("match", path="source_00.py")
+    assert rc == 0
+    assert len(matches.splitlines()) == 31
+    assert matches.endswith("[Results truncated. Narrow the path or pattern.]")
+    capped, rc = bare.search_code("match", max_chars=180)
+    assert rc == 0 and len(capped) <= 180
+    assert "Results truncated" in capped
 
 
 def test_edit_file_replaces_unique_block_creates_files_and_rejects_invalid_edits(box):
@@ -479,6 +591,7 @@ def test_edit_file_replaces_unique_block_creates_files_and_rejects_invalid_edits
 
     out, rc = box.edit_file("calc.py", "return a - b", "return a + b")
     assert rc == 0 and "Updated calc.py around line 2:" in out
+    assert "   2 |     return a + b" in out
     assert box.evaluate(EVAL_META, 60).resolved is True
 
 
@@ -517,39 +630,46 @@ def test_evaluate_resolves_after_fix_and_restores_hidden_tests(box):
     assert "test_calc.py" not in box.capture_patch()
     result = box.evaluate(EVAL_META, 60)
     assert result.resolved is True
-    assert (result.partial_reward, result.timed_out) == (1.0, False)
+    assert not result.timed_out
+    assert not result.infrastructure_error
     assert result.reason == "FAIL_TO_PASS 1/1 passed, PASS_TO_PASS 0/0 ok (f2p_only)"
     assert (workdir_of(box) / "test_calc.py").read_text() == TEST_CALC
 
 
 def test_evaluate_without_fix_fails(box):
     result = box.evaluate(EVAL_META, 60)
-    assert (result.resolved, result.partial_reward, result.timed_out) == (False, 0.0, False)
+    assert (result.resolved, result.infrastructure_error, result.timed_out) == (False, False, False)
     assert result.reason.startswith("FAIL_TO_PASS 0/1 passed")
 
 
 def test_evaluate_syntax_error_scores_zero(box):
     fix(box, "def add(:\n")
     result = box.evaluate(EVAL_META, 60)
-    assert (result.resolved, result.partial_reward, result.timed_out) == (False, 0.0, False)
+    assert (result.resolved, result.infrastructure_error, result.timed_out) == (False, False, False)
 
 
 def test_evaluate_without_fail_to_pass_is_rejected(box):
     assert box.evaluate({"FAIL_TO_PASS": []}, 60) == Evaluation(
-        resolved=False, reason="no FAIL_TO_PASS in eval meta", timed_out=False
+        resolved=False, reason="no FAIL_TO_PASS in eval meta", timed_out=False, infrastructure_error=True
     )
 
 
 def test_evaluate_scales_xdist_workers_with_container_cpus(box, monkeypatch):
     calls: list[str] = []
+    execute = box._exec
 
-    def fake_bash(cmd: str, _timeout: float) -> tuple[str, int]:
-        calls.append(cmd)
-        if "import xdist" in cmd:
-            return ("", 0)
-        return ("PASSED test_calc.py::test_add\n", 0)
+    def fake_exec(argv, *, stdin=None, timeout):
+        if argv[:2] != list(box.shell):
+            return execute(argv, stdin=stdin, timeout=timeout)
+        calls.append(argv[-1])
+        if "import xdist" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        assert json.loads(stdin) == F2P
+        return subprocess.CompletedProcess(
+            argv, 0, f"PASSED test_calc.py::test_add\n{sandbox_module._PYTEST_FINISHED}\n".encode(), b""
+        )
 
-    monkeypatch.setattr(box, "run_bash", fake_bash)
+    monkeypatch.setattr(box, "_exec", fake_exec)
     box.cpus = 1.0
     assert box.evaluate(EVAL_META, 60).resolved is True
     assert len(calls) == 1
@@ -562,23 +682,50 @@ def test_evaluate_scales_xdist_workers_with_container_cpus(box, monkeypatch):
     assert "-n3" in calls[1]
 
 
-def test_evaluate_partial_credit_for_half_fixed_f2p(tmp_path):
+def test_evaluate_requires_all_fail_to_pass_tests(tmp_path):
     f2p = ["test_calc.py::test_add", "test_calc.py::test_add_negative"]
     box = make_sandbox(tmp_path, f2p, test_source=TEST_CALC)
     fix(box, HALF_FIXED_CALC)
     result = box.evaluate({"FAIL_TO_PASS": f2p, "PASS_TO_PASS": []}, 60)
     assert result.resolved is False
-    assert result.partial_reward == 0.5
+    assert result.infrastructure_error is False
     assert result.reason.startswith("FAIL_TO_PASS 1/2 passed")
 
 
 def test_evaluate_f2p_only_ignores_pass_to_pass_in_other_files(box):
     fix(box)
-    meta = {"FAIL_TO_PASS": F2P, "PASS_TO_PASS": ["missing_file.py::test_x"]}
+    (workdir_of(box) / "test_regression.py").write_text("def test_regression():\n    assert False\n")
+    meta = {"FAIL_TO_PASS": F2P, "PASS_TO_PASS": ["test_regression.py::test_regression"]}
     assert box.evaluate(meta, 60, f2p_only=True).resolved is True
     strict = box.evaluate(meta, 60, f2p_only=False)
     assert strict.resolved is False
+    assert not strict.infrastructure_error
     assert strict.reason.endswith("PASS_TO_PASS 0/1 ok")
+
+
+def test_evaluate_passes_large_test_list_on_stdin(box, monkeypatch):
+    nodes = [f"test_calc.py::test_case_{index}_{'x' * 100}" for index in range(1500)]
+    monkeypatch.setattr(box, "_restore_harness", lambda: None)
+
+    def evaluate(argv, *, stdin, timeout):
+        assert len(stdin) > 128 * 1024
+        assert json.loads(stdin) == nodes
+        assert nodes[0] not in argv[-1]
+        output = "\n".join([*(f"PASSED {node}" for node in nodes), sandbox_module._PYTEST_FINISHED])
+        return subprocess.CompletedProcess(argv, 0, output.encode(), b"")
+
+    monkeypatch.setattr(box, "_exec", evaluate)
+    assert box.evaluate({"FAIL_TO_PASS": nodes}, 60).resolved
+
+
+@pytest.mark.parametrize(("returncode", "timed_out"), [(137, False), (124, True)])
+def test_evaluate_interrupted_test_process_is_infrastructure_error(box, monkeypatch, returncode, timed_out):
+    monkeypatch.setattr(box, "_restore_harness", lambda: None)
+    monkeypatch.setattr(box, "_exec", lambda argv, **kwargs: subprocess.CompletedProcess(argv, returncode, b"", b""))
+    result = box.evaluate(EVAL_META, 60)
+    assert not result.resolved
+    assert result.infrastructure_error
+    assert result.timed_out == timed_out
 
 
 @pytest.mark.parametrize("fixed", [True, False], ids=["fixed", "unfixed"])

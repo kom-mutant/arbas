@@ -14,7 +14,7 @@ from openai.types.chat import ChatCompletion
 from pydantic import ValidationError
 
 from examples.swe_smith.hierarchical import run
-from examples.swe_smith.hierarchical.agents import ORCHESTRATOR_TOOLS, Orchestrator, SubAgent, _unparsed_call
+from examples.swe_smith.hierarchical.agents import Orchestrator, SubAgent, _unparsed_call
 from examples.swe_smith.hierarchical.config import AgentSettings, load_config
 from examples.swe_smith.hierarchical.oracle import LinUCB, ModelRouter
 from examples.swe_smith.hierarchical.sandbox import Evaluation
@@ -26,10 +26,17 @@ from examples.swe_smith.hierarchical.types import (
     TaskAssignment,
     TokenUsage,
 )
+from examples.swe_smith.preflight import validate_openrouter
 from examples.swe_smith.train_smith_agent import build_agent_config, load_experiment_config
 from tests.examples.conftest import LocalTestSandbox
 
 TRAINING_YAML = Path(__file__).resolve().parents[2] / "examples/swe_smith/training.yaml"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/"
+OPENROUTER_PROVIDER = {
+    "require_parameters": True,
+    "sort": "price",
+    "quantizations": ["bf16", "fp16", "fp8", "mxfp8", "unknown"],
+}
 
 
 def reply(text=None, tool=None, arguments=None, *, calls=None, finish=None, **fields):
@@ -71,8 +78,9 @@ def reply(text=None, tool=None, arguments=None, *, calls=None, finish=None, **fi
 
 
 class Client:
-    def __init__(self, replies):
+    def __init__(self, replies, base_url="http://127.0.0.1/v1"):
         self.replies, self.requests = list(replies), []
+        self.base_url = base_url
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
     def create(self, **kwargs):
@@ -102,6 +110,7 @@ def config():
     )
     agent_cfg["subagent"]["base_url"] = "https://workers.invalid/v1"
     agent_cfg["subagent"]["model"] = "worker"
+    agent_cfg["sandbox"]["compress_traces"] = False
     agent_cfg["oracle"]["models"] = []
     agent_cfg["oracle"]["learn"] = True
     settings = {
@@ -230,9 +239,21 @@ def test_sequential_assignments_share_files_but_not_histories(config, sandbox):
     assert "shared" in result.assignments[1].messages[-2]["content"]
     assert {t["function"]["name"] for t in root.requests[0]["tools"]} == {"assign_task"}
     assert root.requests[0]["parallel_tool_calls"] is False
-    assert worker.requests[0]["parallel_tool_calls"] is True
-    assert {t["function"]["name"] for t in worker.requests[0]["tools"]} == {"read_file", "edit_file", "bash"}
-    assert {t["function"]["name"] for t in worker.requests[2]["tools"]} == {"read_file", "bash"}
+    assert "extra_body" not in root.requests[0]
+    assert "parallel_tool_calls" not in worker.requests[0]
+    assert {t["function"]["name"] for t in worker.requests[0]["tools"]} == {
+        "find_files",
+        "search_code",
+        "read_file",
+        "edit_file",
+        "bash",
+    }
+    assert {t["function"]["name"] for t in worker.requests[2]["tools"]} == {
+        "find_files",
+        "search_code",
+        "read_file",
+        "bash",
+    }
 
 
 def test_invalid_tools_and_arguments_are_feedback_not_execution(config, sandbox):
@@ -250,8 +271,8 @@ def test_invalid_tools_and_arguments_are_feedback_not_execution(config, sandbox)
     assert result.assignments == []
     assert "Only assign_task is available" in client.requests[1]["messages"][-1]["content"]
     assert "Only assign_task is available" in client.requests[2]["messages"][-1]["content"]
-    assert "Invalid arguments" in client.requests[3]["messages"][-1]["content"]
-    assert "Invalid arguments" in client.requests[4]["messages"][-1]["content"]
+    assert "Invalid assign_task arguments" in client.requests[3]["messages"][-1]["content"]
+    assert "Invalid assign_task arguments" in client.requests[4]["messages"][-1]["content"]
     assert result.orchestrator.tool_errors == {"unknown_tool": 2, "invalid_arguments": 2}
 
 
@@ -277,7 +298,7 @@ def test_orchestrator_retries_tool_call_returned_as_text(config, sandbox):
 def test_orchestrator_preserves_tokens_after_successful_and_rejected_calls(config, sandbox):
     config.orchestrator.preserve_token_history = True
     accepted = reply(tool="assign_task", arguments={"profile": "research", "prompt": "Inspect"})
-    rejected = reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Edit", "homebody": "extra"})
+    rejected = reply(tool="assign_task", arguments={"profile": "fix"})
     final = reply("Done")
     for response, prompt, completion in (
         (accepted, [1], [271, 2665]),
@@ -297,7 +318,7 @@ def test_orchestrator_preserves_tokens_after_successful_and_rejected_calls(confi
     assert "Inspected" in root.requests[1]["messages"][0]["content"]
     assert root.requests[2]["extra_body"]["prompt_prefix_token_ids"] == [1, 271, 2665, 2, 13, 87020, 5495, 15115]
     assert [m["role"] for m in root.requests[2]["messages"]] == ["tool"]
-    assert "homebody" in root.requests[2]["messages"][0]["content"]
+    assert "Invalid assign_task arguments" in root.requests[2]["messages"][0]["content"]
     assert len(result.assignments) == 1
     assert result.orchestrator.summary == "Done"
 
@@ -339,11 +360,33 @@ def test_length_cutoff_never_executes_tools(config, actor, sandbox):
     if actor == "orchestrator":
         result = Orchestrator(config, client, Client([]), sandbox).run("Issue").orchestrator
     else:
+        config.subagent.max_steps = 2
         worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
         result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
     assert result.status == "failed"
     assert result.usage.total_tokens == 120
     assert not (Path(sandbox.root) / "unexpected").exists()
+
+
+@pytest.mark.parametrize("second_cutoff", [False, True])
+def test_worker_recovers_from_one_length_cutoff(config, sandbox, second_cutoff):
+    cutoff = reply(tool="bash", arguments={"command": "touch unexpected"}, finish="length")
+    recovery = reply(tool="bash", arguments={"command": "touch recovered"})
+    client = Client([cutoff, cutoff] if second_cutoff else [cutoff, recovery, reply("Done")])
+    worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
+    config.subagent.max_steps = 4
+
+    result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
+
+    messages = client.requests[1]["messages"]
+    assert messages[-1]["role"] == "user"
+    assert "output limit" in messages[-1]["content"].lower()
+    assert all(not message.get("tool_calls") for message in messages)
+    assert not (Path(sandbox.root) / "unexpected").exists()
+    assert (Path(sandbox.root) / "recovered").exists() == (not second_cutoff)
+    assert result.status == ("failed" if second_cutoff else "completed")
+    assert result.steps_taken == (2 if second_cutoff else 3)
+    assert result.usage.total_tokens == 120 * result.steps_taken
 
 
 def test_api_failure_keeps_command_evidence_and_tokens(config, sandbox):
@@ -456,6 +499,8 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
         ),
         reply("Fixed calc.py" if fixes_bug else "Found subtraction in calc.py; no fix requested"),
     ]
+    for response in commands:
+        response.usage.cost = 0.0005
     replies = {
         "gateway.invalid": [
             reply(
@@ -484,7 +529,8 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
             assert "tools" not in body
             evidence = json.loads(body["messages"][1]["content"])
             assert evidence["assignment"] == task_prompt
-            assert "Modify source only" in evidence["worker_instructions"]
+            assert evidence["profile"] == "fix"
+            assert "worker_instructions" not in evidence
             assert "calc.py" in evidence["command_observations"]
             assert "patch_before" not in evidence
             assert "patch_after" not in evidence
@@ -500,9 +546,9 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
 
     def publish(*args, **kwargs):
         if semantic:
-            assert replies["judge.invalid"] == []
+            assert len(replies["judge.invalid"]) == 1
         if router_enabled:
-            assert checkpoint_updates(config.oracle.checkpoint) == int(learned)
+            assert checkpoint_updates(config.oracle.checkpoint) == 0
         return True
 
     with (
@@ -521,7 +567,10 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
         assert any(
             message.get("reasoning_details") == reasoning_details for message in json.loads(request.content)["messages"]
         )
-    assert saved["reward"] == int(fixes_bug)
+    subagent_penalty = config.reward.subagent_pen_max * 240 / config.reward.subagent_token_ref
+    expected_reward = 1.0 - subagent_penalty if fixes_bug else 0.0
+    assert saved["raw_reward"] == int(fixes_bug)
+    assert saved["reward"] == pytest.approx(expected_reward)
     assert saved["reward_computed"] is True
     assert saved["reward_published"] is True
     assert saved["patch_error"] is None
@@ -552,27 +601,30 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
     assert config.subagent_api_key not in saved_text
     assert config.judge_api_key not in saved_text
     assert [c.args[0] for c in send.call_args_list] == ["agent_output", "reward"]
-    assert send.call_args_list[1].args[1]["value"] == int(fixes_bug)
+    assert send.call_args_list[1].args[1]["value"] == pytest.approx(expected_reward)
     if router_enabled:
         decision = saved["oracle"]["decisions"][0]
         worker_requests = [json.loads(r.content) for r in requests if r.url.host == "workers.invalid"]
         assert {r["model"] for r in worker_requests} == {decision["model"]}
         expected_score = (score if judge_valid else None) if semantic else int(fixes_bug)
         assert decision["score"] == expected_score
-        assert decision["cost"] == 40
+        assert decision["cost"] == pytest.approx(0.001)
         if expected_score is None:
             assert decision["reward"] is None
             assert saved["assignments"][0]["judgment"]["error"]
         else:
-            assert decision["reward"] == pytest.approx(0.8 * expected_score - 0.2 * 40 / 10000)
+            quality = expected_score if fixes_bug else 0.25 * expected_score
+            weight = config.oracle.cost_weight
+            cost_penalty = weight * min(0.001 / config.oracle.cost_ref, 1.0)
+            assert decision["reward"] == pytest.approx((1 - weight) * quality - cost_penalty)
         assert decision["learned"] == learned
-        assert Path(config.oracle.checkpoint).exists() == learned
+        assert not LinUCB.load(config.oracle.checkpoint).reservations
         assert checkpoint_updates(config.oracle.checkpoint) == int(learned)
     else:
         assert "oracle" not in saved
 
 
-def test_episode_outcome_distinguishes_patch_read_failure_and_undelivered_reward(sandbox, config, rollout_result):
+def test_episode_does_not_publish_reward_when_patch_capture_fails(sandbox, config, rollout_result):
     replies = {
         "gateway.invalid": [reply("No edits needed")],
         "workers.invalid": [],
@@ -581,15 +633,17 @@ def test_episode_outcome_distinguishes_patch_read_failure_and_undelivered_reward
         patch.object(run, "load_config", return_value=config),
         patch.object(run, "OpenAI", side_effect=scripted_openai(replies)),
         patch.object(sandbox, "capture_patch", side_effect=RuntimeError("git index corrupted")),
-        patch.object(run, "post_event", return_value=False),
+        patch.object(run, "post_event") as send,
+        pytest.raises(RuntimeError, match="git index corrupted"),
     ):
         run.main(sandbox=sandbox)
 
     saved = json.loads(rollout_result.read_text())
     assert saved["patch"] is None
     assert "git index corrupted" in saved["patch_error"]
-    assert saved["reward_computed"] is True
+    assert saved["reward_computed"] is False
     assert saved["reward_published"] is False
+    send.assert_not_called()
 
 
 def test_main_resolves_default_checkpoint_under_run_dir_without_mutating_config(
@@ -626,6 +680,75 @@ def test_rollout_worker_runs_main():
     with patch.object(run, "main") as main:
         run.RolloutWorker().run()
     main.assert_called_once_with()
+
+
+def test_single_rollout_fetches_large_test_metadata_and_keeps_token_history(
+    config, task, sandbox, rollout_result, monkeypatch
+):
+    config.agent_mode = "single"
+    config.orchestrator.preserve_token_history = True
+    config.oracle.models = ["unused/router-arm"]
+    monkeypatch.setenv("ARBAS_AGENT_CONFIG", config.model_dump_json(include=set(AgentSettings.model_fields)))
+    monkeypatch.setenv("AGL_KEY", config.orchestrator_api_key)
+    monkeypatch.setenv("AGL_OPENAI_BASE_URL", config.orchestrator_base_url)
+    monkeypatch.delenv("ORCHESTRATOR_BASE_URL", raising=False)
+    monkeypatch.delenv("SUBAGENT_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("AGL_TASK_INPUT")
+    monkeypatch.delenv("AGL_EVAL_META")
+    rollout_url = "http://events.invalid/api/rollouts/r1"
+    monkeypatch.setenv("AGL_ROLLOUT_URL", rollout_url)
+    metadata = json.dumps(
+        {
+            **task,
+            "PASS_TO_PASS": [f"test_other_files.py::test_regression_{index}" for index in range(5000)],
+        }
+    )
+    assert len(metadata.encode()) > 128 * 1024
+    response = httpx.Response(
+        200,
+        request=httpx.Request("GET", rollout_url),
+        json={"rollout": {"input": {"problem_statement": "Fix addition", "eval_meta": metadata}}},
+    )
+
+    edit = reply(tool="edit_file", arguments={"path": "calc.py", "old_str": "a - b", "new_str": "a + b"})
+    edit.prompt_token_ids = [1, 2]
+    edit.choices[0].token_ids = [3, 4]
+    final = reply("Fixed addition")
+    final.prompt_token_ids = [1, 2, 3, 4, 5]
+    final.choices[0].token_ids = [6]
+    client = Client([edit, final])
+
+    with (
+        patch.object(run.httpx, "get", return_value=response) as fetch,
+        patch.object(run, "OpenAI") as openai,
+        patch.object(run, "post_event", return_value=True) as send,
+    ):
+        openai.return_value.__enter__.return_value = client
+        run.main(sandbox=sandbox)
+
+    fetch.assert_called_once()
+    assert fetch.call_args.args == (rollout_url,)
+    assert fetch.call_args.kwargs["headers"]["Authorization"] == f"Bearer {config.orchestrator_api_key}"
+    openai.assert_called_once()
+    assert {tool["function"]["name"] for tool in client.requests[0]["tools"]} == {
+        "find_files",
+        "search_code",
+        "read_file",
+        "edit_file",
+        "bash",
+    }
+    assert "parallel_tool_calls" not in client.requests[0]
+    assert client.requests[1]["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4]
+    assert [message["role"] for message in client.requests[1]["messages"]] == ["tool"]
+    assert "[Tool turns remaining: 15]" in client.requests[1]["messages"][0]["content"]
+    saved = json.loads(rollout_result.read_text())
+    assert saved["reward"] == 1.0
+    assert saved["assignment_count"] == 0
+    assert saved["assignments"] == []
+    assert "oracle" not in saved
+    assert "+    return a + b" in saved["patch"]
+    assert [call.args[0] for call in send.call_args_list] == ["agent_output", "reward", "episode_metrics"]
 
 
 @pytest.mark.parametrize("failure_stage", ["judge", "feedback"])
@@ -670,10 +793,11 @@ def test_main_publishes_and_saves_even_when_judge_or_feedback_raises(
         run.main(sandbox=sandbox)
 
     assert [c.args[0] for c in send.call_args_list] == ["agent_output", "reward"]
-    assert send.call_args_list[1].args[1]["value"] == 1.0
+    expected_reward = 1.0 - config.reward.subagent_pen_max * 240 / config.reward.subagent_token_ref
+    assert send.call_args_list[1].args[1]["value"] == pytest.approx(expected_reward)
     assert send.call_args_list[1].args[1]["resolved"] is True
     saved = json.loads(rollout_result.read_text())
-    assert saved["reward"] == 1.0
+    assert saved["reward"] == pytest.approx(expected_reward)
     assert saved["resolved"] is True
     assert saved["reward_computed"] is True
     assert saved["reward_published"] is True
@@ -723,11 +847,11 @@ def test_configured_subagent_key_env_and_agl_key_are_required():
                 "ARBAS_AGENT_CONFIG": encoded,
                 "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
                 "AGL_KEY": "gateway",
-                "OPENROUTER_API_KEY": "router",
+                "POLZA_API_KEY": "legacy-ignored",
             },
             clear=True,
         ),
-        pytest.raises(ValueError, match="Set POLZA_API_KEY"),
+        pytest.raises(ValueError, match="Set OPENROUTER_API_KEY"),
     ):
         load_config()
 
@@ -738,7 +862,7 @@ def test_configured_subagent_key_env_and_agl_key_are_required():
                 "ARBAS_AGENT_CONFIG": encoded,
                 "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
                 "OPENAI_API_KEY": "legacy-ignored",
-                "POLZA_API_KEY": "polza",
+                "OPENROUTER_API_KEY": "router",
             },
             clear=True,
         ),
@@ -750,19 +874,24 @@ def test_configured_subagent_key_env_and_agl_key_are_required():
         "ARBAS_AGENT_CONFIG": encoded,
         "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
         "AGL_KEY": "gateway",
-        "POLZA_API_KEY": "polza-subagent",
+        "OPENROUTER_API_KEY": "router-subagent",
     }
     with patch.dict("os.environ", shared_env, clear=True):
         shared_cfg = load_config()
-    assert run.judge_connection(shared_cfg) == ("https://polza.ai/api/v1", "polza-subagent")
+    assert run.judge_connection(shared_cfg) == ("https://openrouter.ai/api/v1", "router-subagent")
 
     separate_judge = base_agent_settings_dict()
     separate_judge["judge"]["base_url"] = "https://separate-judge.invalid/v1"
     separate_encoded = AgentSettings.model_validate(separate_judge).model_dump_json()
-    with patch.dict("os.environ", {**shared_env, "ARBAS_AGENT_CONFIG": separate_encoded}, clear=True):
+    separate_env = {**shared_env, "ARBAS_AGENT_CONFIG": separate_encoded}
+    with (
+        patch.dict("os.environ", separate_env, clear=True),
+        pytest.raises(ValueError, match=r"Set JUDGE_API_KEY for the separate judge\.base_url"),
+    ):
+        load_config()
+    with patch.dict("os.environ", {**separate_env, "JUDGE_API_KEY": "judge-key"}, clear=True):
         separate_cfg = load_config()
-    with pytest.raises(ValueError, match=r"Set JUDGE_API_KEY for the separate judge\.base_url"):
-        run.judge_connection(separate_cfg)
+    assert run.judge_connection(separate_cfg) == ("https://separate-judge.invalid/v1", "judge-key")
 
     legacy_host_cfg = base_agent_settings_dict()
     legacy_host_cfg["subagent"].pop("api_key_env", None)
@@ -796,7 +925,7 @@ def test_build_agent_config_resolves_interpolations_and_overrides():
     assert parsed.orchestrator.max_turns == 10
     assert parsed.orchestrator.preserve_token_history
     assert parsed.oracle.checkpoint is None
-    assert parsed.subagent.api_key_env == "POLZA_API_KEY"
+    assert parsed.subagent.api_key_env == "OPENROUTER_API_KEY"
 
     with pytest.raises(ValidationError, match="file path or null"):
         build_agent_config(TRAINING_YAML, config_overrides=["agents.oracle.checkpoint=auto"])
@@ -864,10 +993,12 @@ def test_training_reward_uses_yaml_penalty_settings(config):
         steps_taken=90,
         usage=TokenUsage(max_prompt_tokens=57000),
     )
-    solved = Evaluation(resolved=True, reason="", timed_out=False, partial_reward=1.0)
+    solved = Evaluation(resolved=True, reason="", timed_out=False)
     unsolved = Evaluation(resolved=False, reason="", timed_out=False)
     assert run.training_reward(solved, result, config) == pytest.approx(0.9)
-    assert run.training_reward(unsolved, result, config) == 0.0
+    assert run.training_reward(solved, result, config, subagent_tokens=40_000) == pytest.approx(0.85)
+    assert run.training_reward(solved, result, config, subagent_tokens=80_000) == pytest.approx(0.8)
+    assert run.training_reward(unsolved, result, config, subagent_tokens=80_000) == 0.0
     config.mode = "val"
     assert run.training_reward(solved, result, config) == 1.0
 
@@ -878,63 +1009,79 @@ def test_training_reward_uses_yaml_penalty_settings(config):
         AgentSettings.model_validate(bad_reward)
 
 
-@pytest.mark.parametrize(
-    ("failure", "regression", "exit_code", "expected"),
-    [
-        ("FAILED", "PASSED", 1, 0.75),
-        ("FAILED", "FAILED", 1, 0.0),
-        ("ERROR", "PASSED", 1, 0.0),
-        ("FAILED", "PASSED", 124, 0.0),
-    ],
-)
-def test_partial_reward_requires_completed_tests_without_regressions(
-    config, sandbox, failure, regression, exit_code, expected
-):
-    fail_to_pass = [f"test_suite.py::test_fix_{i}" for i in range(4)]
-    pass_to_pass = "test_suite.py::test_existing"
-    output = "\n".join(
-        [f"PASSED {node}" for node in fail_to_pass[:3]]
-        + [f"{failure} {fail_to_pass[3]}", f"{regression} {pass_to_pass}"]
-    )
-    with patch.object(sandbox, "run_bash", side_effect=[(output, exit_code)]):
-        evaluation = sandbox.evaluate({"FAIL_TO_PASS": fail_to_pass, "PASS_TO_PASS": [pass_to_pass]}, 20)
-
-    result = AgentRunResult(agent_name="orchestrator", model="model")
-    config.mode = "train"
-    assert evaluation.resolved is False
-    config.reward.partial_credit = False
-    assert run.training_reward(evaluation, result, config) == 0.0
-    config.reward.partial_credit = True
-    assert run.training_reward(evaluation, result, config) == expected
-    config.mode = "val"
-    assert run.training_reward(evaluation, result, config) == 0.0
-
-
 def test_oracle_routes_each_assignment_then_learns_from_delayed_score(config, tmp_path, sandbox):
     config.oracle.models = ["test/small", "test/large"]
     config.oracle.checkpoint = str(tmp_path / "router.pkl")
     config.subagent.reasoning = {"effort": "low"}
+    sandbox._init_baseline()
     router = ModelRouter(config)
+    context = "TypeError in helper.py"
     root = Client(
         [
+            reply(tool="unknown_tool"),
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Find bug", "context": "First"}),
-            reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Fix bug", "context": "Second"}),
+            reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Fix bug", "context": context}),
             reply("Done"),
         ]
     )
-    worker = Client([reply("Found"), reply("Fixed")])
-    swarm = Orchestrator(config, root, worker, sandbox, router).run("An original issue " * 800)
-    decisions = router.report()["decisions"]
+    worker = Client(
+        [
+            reply(tool="bash", arguments={"command": "touch calc.py"}),
+            reply(finish="content_filter"),
+            reply("Fixed"),
+        ]
+    )
+    swarm = Orchestrator(config, root, worker, sandbox, router).run("An issue in calc.py " * 800)
+    report = router.report()
+    decisions = report["decisions"]
     assert len(decisions) == 2
     assert len({d["program_id"] for d in decisions}) == 2
     assert [d["agent_name"] for d in decisions] == ["fix_1", "fix_2"]
     assert [d["model"] for d in decisions] == [r.model for r in swarm.assignments]
     assert all(r["extra_body"] == {"reasoning": {"effort": "low"}} for r in worker.requests)
-    assert decisions[0]["features"] != decisions[1]["features"]
+    first, second = [
+        dict(zip(report["selector"]["feature_names"], decision["features"], strict=True)) for decision in decisions
+    ]
+    assert first == pytest.approx(
+        {
+            "profile_research": 0,
+            "profile_fix": 1,
+            "profile_verify": 0,
+            "turn_progress": 2 / 100,
+            "assignment_progress": 1 / 99,
+            "is_repeat_profile": 0,
+            "prev_failed_or_limit": 0,
+            "has_workspace_changes": 0,
+            "workspace_file_count": 0,
+            "issue_length": 1,
+            "assignment_prompt_length": len("Find bug") / 1024,
+            "context_length": len("First") / 2000,
+            "has_error_marker": 0,
+            "mentions_multiple_python_files": 0,
+            "bias": 1,
+        }
+    )
+    assert second == pytest.approx(
+        first
+        | {
+            "turn_progress": 3 / 100,
+            "assignment_progress": 2 / 99,
+            "is_repeat_profile": 1,
+            "prev_failed_or_limit": 1,
+            "has_workspace_changes": 1,
+            "workspace_file_count": 1 / 8,
+            "assignment_prompt_length": len("Fix bug") / 1024,
+            "context_length": len(context) / 2000,
+            "has_error_marker": 1,
+            "mentions_multiple_python_files": 1,
+        }
+    )
     assert router.selector.n_update == 0
-    assert not Path(config.oracle.checkpoint).exists()
+    assert len(LinUCB.load(config.oracle.checkpoint).reservations) == 2
+    assert {d["model"] for d in decisions} == set(config.oracle.models)
 
-    router.feedback([1, 0], swarm.assignments)
+    swarm.assignments[1].usage.cost_usd = 0.001
+    router.feedback([1, 0], swarm.assignments, resolved=True)
     assert LinUCB.load(config.oracle.checkpoint).n_update == 2
     assert [d["score"] for d in router.report()["decisions"]] == [1, 0]
     assert router.report()["decisions"][0]["reward"] > 0
@@ -948,26 +1095,68 @@ def test_oracle_routes_each_assignment_then_learns_from_delayed_score(config, tm
     for x, d in router.choices:
         expected_b[resumed.selector.index[d["model"]]] += d["reward"] * x
     np.testing.assert_allclose(resumed.selector.b, expected_b)
+    state = resumed.selector.state()
+    assert state["feature_names"] == list(first)
+    for index, model in enumerate(resumed.selector.models):
+        np.testing.assert_allclose(state["theta"][model], np.linalg.solve(resumed.selector.A[index], expected_b[index]))
+
+
+def route_initial_fix(router, defaults):
+    spec = AgentSpec(name="fix_1", profile="fix", system_prompt="Fix")
+    return router.select(
+        "Issue",
+        spec,
+        TaskAssignment(agent_name=spec.name, prompt="Fix"),
+        defaults,
+        turn=1,
+        previous_assignments=(),
+        workspace_files=(),
+    )
 
 
 @pytest.mark.parametrize("validation_mode", [False, True])
 def test_oracle_frozen_evaluation_does_not_change_checkpoint(config, tmp_path, validation_mode):
     config.oracle.models = ["test/small", "test/large"]
     config.oracle.checkpoint = str(tmp_path / "router.pkl")
-    LinUCB(config.oracle.models).save(config.oracle.checkpoint)
+    ModelRouter(config).selector.save(config.oracle.checkpoint)
     before = Path(config.oracle.checkpoint).read_bytes()
     if validation_mode:
         config.mode = "val"
     else:
         config.oracle.learn = False
     router = ModelRouter(config)
-    spec = AgentSpec(name="fix_1", profile="fix", system_prompt="Fix")
-    settings = router.select("Issue", spec, TaskAssignment(agent_name=spec.name, prompt="Fix"), config.subagent)
-    router.feedback([1], [AssignmentResult(agent_name=spec.name, model=settings.model)])
+    settings = route_initial_fix(router, config.subagent)
+    router.feedback([1], [AssignmentResult(agent_name="fix_1", model=settings.model)], resolved=True)
     assert router.selector.n_update == 0
     assert router.report()["decisions"][0]["learned"] is False
     assert Path(config.oracle.checkpoint).read_bytes() == before
     assert not Path(config.oracle.checkpoint).with_suffix(".lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("learn", "alpha", "expected"),
+    [(False, 0.3, "test/known"), (True, 0.3, "test/unseen"), (True, 0.05, "test/known")],
+)
+def test_oracle_exploration_uses_config_only_during_learning(config, tmp_path, learn, alpha, expected):
+    config.oracle.models = ["test/known", "test/unseen"]
+    config.oracle.checkpoint = str(tmp_path / "router.pkl")
+    config.oracle.learn = False
+    router = ModelRouter(config)
+    route_initial_fix(router, config.subagent)
+    selector = router.selector
+    x = router.choices[0][0]
+    selector.update(x, "test/known", 0.2)
+    selector.pulls[:] = config.oracle.warmup_assignments
+    selector.save(config.oracle.checkpoint)
+
+    config.oracle.learn = learn
+    config.oracle.alpha_ucb = alpha
+    router = ModelRouter(config)
+    try:
+        assert route_initial_fix(router, config.subagent).model == expected
+        assert router.selector.state()["alpha_ucb"] == alpha
+    finally:
+        router.release()
 
 
 def test_oracle_shared_checkpoint_keeps_updates_from_other_episodes(config, tmp_path):
@@ -976,42 +1165,52 @@ def test_oracle_shared_checkpoint_keeps_updates_from_other_episodes(config, tmp_
     routers = [ModelRouter(config) for _ in range(4)]
 
     def episode(router):
-        spec = AgentSpec(name="fix_1", profile="fix", system_prompt="Fix")
-        settings = router.select("Issue", spec, TaskAssignment(agent_name=spec.name, prompt="Fix"), config.subagent)
-        result = AssignmentResult(agent_name=spec.name, model=settings.model, usage=TokenUsage(completion_tokens=100))
-        router.feedback([1], [result])
+        settings = route_initial_fix(router, config.subagent)
+        result = AssignmentResult(agent_name="fix_1", model=settings.model, usage=TokenUsage(cost_usd=0.0001))
+        router.feedback([1], [result], resolved=True)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(episode, routers))
     learned = LinUCB.load(config.oracle.checkpoint)
     assert learned.n_select == 4
     assert learned.n_update == 4
-    assert learned.pulls.sum() == 4
+    assert learned.pulls.tolist() == [2, 2]
     x = routers[0].choices[0][0]
-    np.testing.assert_allclose(learned.A.sum(axis=0), 2 * np.eye(64) + 4 * np.outer(x, x))
-    np.testing.assert_allclose(learned.b.sum(axis=0), 4 * (0.8 - 0.2 * 100 / 10000) * x)
+    np.testing.assert_allclose(learned.A.sum(axis=0), 2 * np.eye(learned.d) + 4 * np.outer(x, x))
+    np.testing.assert_allclose(learned.b.sum(axis=0), 4 * (0.8 - 0.2 * 0.0001 / config.oracle.cost_ref) * x)
 
 
 def test_oracle_rejects_checkpoint_from_another_model_pool(config, tmp_path):
     config.oracle.checkpoint = str(tmp_path / "router.pkl")
-    LinUCB(["old/model"]).save(config.oracle.checkpoint)
+    config.oracle.models = ["old/model"]
+    ModelRouter(config).selector.save(config.oracle.checkpoint)
     config.oracle.models = ["test/small", "test/large"]
     with pytest.raises(ValueError, match="checkpoint pool"):
         ModelRouter(config)
 
 
+def test_oracle_rejects_hashing_checkpoint(config, tmp_path):
+    config.oracle.models = ["test/small"]
+    config.oracle.checkpoint = str(tmp_path / "router.pkl")
+    selector = LinUCB(config.oracle.models, feature_names=[f"legacy_{i}" for i in range(64)], alpha_ucb=1.0)
+    del selector.feature_names
+    selector.save(config.oracle.checkpoint)
+    with pytest.raises(ValueError, match="incompatible feature schema"):
+        ModelRouter(config)
+
+
 def test_oracle_resumes_from_saved_checkpoint(config, tmp_path):
     checkpoint = tmp_path / "linucb.pkl"
-    selector = LinUCB(["test/small", "test/large"])
-    selector.update(np.ones(64) / 8.0, "test/small", 0.5)
-    selector.save(checkpoint)
-
     config.oracle.models = ["test/small", "test/large"]
     config.oracle.checkpoint = str(checkpoint)
+    selector = ModelRouter(config).selector
+    selector.update(np.ones(selector.d) / np.sqrt(selector.d), "test/small", 0.5)
+    selector.save(checkpoint)
     router = ModelRouter(config)
-    spec = AgentSpec(name="fix_1", profile="fix", system_prompt="Fix")
-    settings = router.select("Issue", spec, TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
-    router.feedback([1.0], [AssignmentResult(agent_name="fix_1", model=settings.model, usage=TokenUsage())])
+    settings = route_initial_fix(router, config.subagent)
+    router.feedback(
+        [1.0], [AssignmentResult(agent_name="fix_1", model=settings.model, usage=TokenUsage())], resolved=True
+    )
     report = json.loads(json.dumps(router.report()))
     assert report["selector"]["n_select"] == 1
     assert report["selector"]["n_update"] == 2
@@ -1023,6 +1222,7 @@ def assignment_result():
     return AssignmentResult(
         agent_name="worker_identity",
         model="worker_model_identity",
+        profile="research",
         assignment=TaskAssignment(
             agent_name="worker_identity", prompt="Find the arithmetic bug", context="Look at calc"
         ),
@@ -1045,6 +1245,8 @@ def test_semantic_judge_gets_evidence_without_worker_model_or_identity(config, a
     assert request["response_format"] == {"type": "json_object"}
     evidence = json.loads(request["messages"][1]["content"])
     assert evidence["assignment"] == "Find the arithmetic bug"
+    assert evidence["profile"] == "research"
+    assert "worker_instructions" not in evidence
     assert "cat calc.py" in evidence["command_observations"]
     assert evidence["step_patch"] == assignment_result.step_patch
     assert "patch_before" not in evidence
@@ -1058,6 +1260,62 @@ def test_semantic_judge_gets_evidence_without_worker_model_or_identity(config, a
     run.evaluate_assignment(client_missing, "Fix addition", assignment_result, config)
     missing_evidence = json.loads(client_missing.requests[0]["messages"][1]["content"])
     assert missing_evidence["step_patch"] is None
+
+
+def test_openrouter_subagent_and_judge_use_routing_without_configured_prices(config, assignment_result, sandbox):
+    config.openrouter_prices.clear()
+    config.subagent.base_url = OPENROUTER_URL
+    config.subagent.reasoning = {"effort": "low"}
+    worker_client = Client([reply(tool="bash", arguments={"command": "true"}), reply("Done")], OPENROUTER_URL)
+    worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), worker_client, config, sandbox)
+    assignment = TaskAssignment(agent_name="fix_1", prompt="Fix")
+    assert worker.execute("Issue", assignment, config.subagent).status == "completed"
+    assert "tools" in worker_client.requests[0]
+    for request in worker_client.requests:
+        assert "parallel_tool_calls" not in request
+        assert request["extra_body"] == {"provider": OPENROUTER_PROVIDER, "reasoning": {"effort": "low"}}
+
+    config.judge.reasoning = {"enabled": False}
+    judge_client = Client([reply('{"score":1,"reason":"Checked"}')], OPENROUTER_URL)
+    assert run.evaluate_assignment(judge_client, "Issue", assignment_result, config).score == 1.0
+    assert judge_client.requests[0]["response_format"] == {"type": "json_object"}
+    assert judge_client.requests[0]["extra_body"] == {
+        "provider": OPENROUTER_PROVIDER,
+        "reasoning": {"enabled": False},
+    }
+
+
+def test_openrouter_preflight_sends_runtime_parameters(monkeypatch):
+    settings = AgentSettings.model_validate(base_agent_settings_dict())
+    requests = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        response = reply('{"score":1,"reason":"Checked"}') if "response_format" in body else reply(tool="check")
+        return httpx.Response(200, json=response.model_dump(mode="json"))
+
+    def make_client(**kwargs):
+        return OpenAI(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+
+    monkeypatch.setattr("openai.OpenAI", make_client)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    validate_openrouter(settings)
+
+    subagents, judge = requests[:-1], requests[-1]
+    assert [request["model"] for request in subagents] == settings.oracle.models
+    for request in subagents:
+        assert request["max_tokens"] == 4096
+        assert request["temperature"] == settings.subagent.temperature
+        assert request["reasoning"] == {"effort": "low"}
+        assert request["provider"] == OPENROUTER_PROVIDER
+        assert "parallel_tool_calls" not in request
+        assert "tool_choice" not in request  # Use the API default, as the rollout worker does.
+    assert judge["max_tokens"] == 1024
+    assert judge["temperature"] == settings.judge.temperature
+    assert judge["reasoning"] == {"enabled": False}
+    assert judge["provider"] == OPENROUTER_PROVIDER
+    assert judge["response_format"] == {"type": "json_object"}
 
 
 @pytest.mark.parametrize(
@@ -1085,6 +1343,7 @@ def test_judge_truncates_overlong_observations_and_patch_without_mutating_episod
     saved_patch = "DIFF_START\n" + "+added_line\n" * 1000 + "DIFF_END"
     assignment_result.messages = [dict(m) for m in saved_messages]
     assignment_result.step_patch = saved_patch
+    assignment_result.summary = "Report " + "x" * 2000 + " end"
 
     client = Client([reply('{"score":0.3,"reason":"Evidence received"}')])
     run.evaluate_assignment(client, "Fix addition", assignment_result, config)
@@ -1094,11 +1353,13 @@ def test_judge_truncates_overlong_observations_and_patch_without_mutating_episod
     assert evidence["command_observations"].endswith(" END")
     assert evidence["command_observations"].count("truncated:") == 1
     assert "[command_observations truncated:" in evidence["command_observations"]
-    assert len(evidence["command_observations"]) <= 8000
+    assert len(evidence["command_observations"]) <= 3000
     assert evidence["step_patch"].startswith("DIFF_START\n")
     assert evidence["step_patch"].endswith("DIFF_END")
     assert "[step_patch truncated:" in evidence["step_patch"]
-    assert len(evidence["step_patch"]) <= 8000
+    assert len(evidence["step_patch"]) <= 3000
+    assert len(evidence["report"]) <= 1200
+    assert evidence["report"].startswith("Report ") and evidence["report"].endswith(" end")
     assert assignment_result.messages == saved_messages
     assert assignment_result.step_patch == saved_patch
 
@@ -1111,12 +1372,18 @@ def test_oracle_skips_failed_judgments_but_updates_for_valid_zero(config, tmp_pa
     results = []
     for prompt in ["First", "Second", "Third"]:
         assignment = TaskAssignment(agent_name=spec.name, prompt=prompt)
-        settings = router.select("Issue", spec, assignment, config.subagent)
+        settings = router.select(
+            "Issue",
+            spec,
+            assignment,
+            config.subagent,
+            turn=len(results) + 1,
+            previous_assignments=results,
+            workspace_files=(),
+        )
         results.append(AssignmentResult(agent_name=spec.name, model=settings.model, assignment=assignment))
-    router.feedback([None, None, None], results)
-    assert not Path(config.oracle.checkpoint).exists()
     assert router.selector.n_update == 0
-    router.feedback([1, None, 0], results)
+    router.feedback([1, None, 0], results, resolved=True)
     assert router.selector.n_update == 2
     assert LinUCB.load(config.oracle.checkpoint).n_update == 2
     assert [d["learned"] for d in router.report()["decisions"]] == [True, False, True]
@@ -1176,7 +1443,17 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     first_worker_payload = json.loads(worker.requests[0]["messages"][1]["content"])
     second_worker_payload = json.loads(worker.requests[2]["messages"][1]["content"])
     assert first_worker_payload["workspace_files"] == []
+    assert "prior_progress" not in first_worker_payload
     assert second_worker_payload["workspace_files"] == ["M\tcalc.py"]
+    assert second_worker_payload["prior_progress"] == [
+        {
+            "agent_name": "fix_1",
+            "profile": "fix",
+            "status": "completed",
+            "step_diff_stat": results[0].step_diff_stat,
+            "summary": "First change",
+        }
+    ]
 
     first_root_tool_reply = json.loads(root.requests[1]["messages"][-1]["content"])
     assert "calc.py" in first_root_tool_reply["step_diff_stat"]
@@ -1196,7 +1473,14 @@ def test_subagent_batches_up_to_four_reads_and_rejects_mixed_or_oversized_batche
 
     client = Client(
         [
-            reply(calls=[("read_file", {"path": f"f{idx}.py"}) for idx in range(1, 5)]),
+            reply(
+                calls=[
+                    ("find_files", {"pattern": "f1.py"}),
+                    ("search_code", {"query": "VAL_2", "file_glob": "f2.py"}),
+                    ("read_file", {"path": "f3.py"}),
+                    ("read_file", {"path": "f4.py"}),
+                ]
+            ),
             reply(calls=[("read_file", {"path": f"f{idx}.py"}) for idx in range(1, 6)]),
             reply(
                 calls=[
@@ -1229,8 +1513,10 @@ def test_subagent_batches_up_to_four_reads_and_rejects_mixed_or_oversized_batche
     tool_msgs = [m for m in result.messages if m["role"] == "tool"]
     assert len(tool_msgs) == 4 + 5 + 2 + 2 + 1
     assert [m["tool_call_id"] for m in tool_msgs[:4]] == ["call-1", "call-2", "call-3", "call-4"]
-    assert all(f"VAL_{idx}" in tool_msgs[idx - 1]["content"] for idx in range(1, 5))
-    assert all("Only read_file may be batched" in m["content"] for m in tool_msgs[4:13])
+    assert tool_msgs[0]["content"] == "f1.py"
+    assert all(f"VAL_{idx}" in tool_msgs[idx - 1]["content"] for idx in range(2, 5))
+    assert sum("Tool turns remaining" in msg["content"] for msg in tool_msgs[:4]) == 1
+    assert all("Only read-only tools" in m["content"] for m in tool_msgs[4:13])
 
 
 def test_readonly_profiles_reject_edit_file_and_orchestrator_rejects_parallel_assign_task(config, sandbox):
@@ -1412,21 +1698,19 @@ def test_prepare_ray_preserves_worker_defaults(monkeypatch):
     assert config.ray_kwargs.ray_init.runtime_env.env_vars["CPATH"] == "/custom/include"
 
 
-def test_extra_assignment_arguments_are_rejected(config, sandbox):
-    assignment_tool = next(tool for tool in ORCHESTRATOR_TOOLS if tool["function"]["name"] == "assign_task")
-    assert assignment_tool["function"]["parameters"]["additionalProperties"] is False
+def test_extra_assignment_arguments_are_ignored(config, sandbox):
     root = Client(
         [
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Fix", "prompt_2": "Lost instruction"}),
             reply("Done"),
         ]
     )
-    worker = Client([])
+    worker = Client([reply("Inspected")])
     result = Orchestrator(config, root, worker, sandbox).run("Issue")
-    assert not result.assignments
-    assert "extra_forbidden" in root.requests[1]["messages"][-1]["content"]
-    assert result.orchestrator.tool_errors == {"invalid_arguments": 1}
-    assert not worker.requests
+    assert result.assignments[0].assignment.prompt == "Fix"
+    assert "Lost instruction" not in worker.requests[0]["messages"][-1]["content"]
+    assert result.orchestrator.tool_errors == {}
+    assert len(worker.requests) == 1
 
 
 def test_budget_reserves_report_without_extra_request(config, sandbox):
@@ -1441,6 +1725,29 @@ def test_budget_reserves_report_without_extra_request(config, sandbox):
     assert result.steps_taken == 2
     assert "tools" not in client.requests[-1]
     assert "evidence" in json.dumps(client.requests[-1]["messages"])
+
+
+def test_orchestrator_reserves_report_and_keeps_token_prefix(config, sandbox):
+    config.orchestrator.max_turns = 2
+    config.orchestrator.preserve_token_history = True
+    delegation = reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Fix"})
+    delegation.prompt_token_ids = [1, 2]
+    delegation.choices[0].token_ids = [3, 4]
+    final = reply("Finished")
+    final.prompt_token_ids = [1, 2, 3, 4, 5]
+    final.choices[0].token_ids = [6]
+    root = Client([delegation, final])
+    worker = Client([reply("Fixed and checked")])
+
+    result = Orchestrator(config, root, worker, sandbox).run("Issue")
+    assert len(result.assignments) == 1
+    assert result.orchestrator.status == "completed"
+    request = root.requests[-1]
+    assert "tools" not in request
+    assert request["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4]
+    observation, reminder = request["messages"]
+    assert json.loads(observation["content"])["turns_remaining"] == 1
+    assert "final report" in reminder["content"]
 
 
 def test_budget_reserves_report_empty_summary_sets_step_limit(config, sandbox):

@@ -138,7 +138,8 @@ class LocalReconciler:
         params = httpx.QueryParams()
         params = params.add("state_in", RolloutState.QUEUING.value)
         params = params.add("state_in", RolloutState.RUNNING.value)
-        params = params.add("limit", 50)
+        params = params.add("limit", max(50, self._pool_size + len(self._rid_to_proc)))
+        params = params.add("include_input", "false")
         response = await self._api.get("/api/rollouts", params=params)
         response.raise_for_status()
         rollouts = [Rollout.model_validate(item) for item in response.json()]
@@ -166,7 +167,8 @@ class LocalReconciler:
                     await self._patch(rollout.rollout_id, RolloutState.RUNNING, last_attempt_id=item.attempt_id)
                 continue
 
-            await self._finish_proc(rollout, item)
+            if await self._finish_proc(rollout, item):
+                self._rid_to_proc.pop(rollout.rollout_id, None)
 
         now = time.monotonic()
         for rollout_id, item in list(self._rid_to_proc.items()):
@@ -178,8 +180,9 @@ class LocalReconciler:
                 timeout is not None
                 and (now - item.spawned_at) > timeout
                 and await self._kill_process_group(rollout_id, item)
+                and await self._patch(rollout_id, RolloutState.FAILED, "local subprocess timed out")
             ):
-                await self._patch(rollout_id, RolloutState.FAILED, "local subprocess timed out")
+                self._rid_to_proc.pop(rollout_id, None)
 
     async def _finish_proc(self, rollout: Rollout, item: Proc) -> bool:
         if rollout.status.state == RolloutState.QUEUING:
@@ -223,6 +226,7 @@ class LocalReconciler:
             mode = "train" if rollout.is_train else "val"
             agent_url = self._config.agl_server.get("agent_url", None)
             agent_base_url = str(agent_url or self._config.agl_server.url).rstrip("/")
+            rollout_url = f"{agent_base_url}/api/rollouts/{rollout.rollout_id}"
             env = {
                 **os.environ,
                 "AGL_KEY": str(self._config.agl_server.key or ""),
@@ -232,9 +236,15 @@ class LocalReconciler:
                 "AGL_OPENAI_BASE_URL": (
                     f"{agent_base_url}/proxy/rollout/{rollout.rollout_id}/attempt/{attempt_id}/mode/{mode}/openai/v1"
                 ),
-                "AGL_EVENT_URL": (f"{agent_base_url}/api/rollouts/{rollout.rollout_id}/attempt/{attempt_id}/events"),
+                "AGL_ROLLOUT_URL": rollout_url,
+                "AGL_EVENT_URL": f"{rollout_url}/attempt/{attempt_id}/events",
             }
-            env.update(_build_env_from_map(rollout.input, rollout.config.local.env_map))
+            task_input = rollout.input
+            if task_input is None and rollout.config.local.env_map:
+                response = await self._api.get(f"/api/rollouts/{rollout.rollout_id}")
+                response.raise_for_status()
+                task_input = response.json()["rollout"]["input"]
+            env.update(_build_env_from_map(task_input, rollout.config.local.env_map))
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-c",

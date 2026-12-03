@@ -125,9 +125,6 @@ def build_config(
     OmegaConf.set_struct(base_cfg, False)
     base_cfg.agentlightning.local.agent_class = "examples.swe_smith.hierarchical.run:RolloutWorker"
     base_cfg.agentlightning.local.env_map = {
-        "IMAGE_NAME": "input.image_name",
-        "AGL_TASK_INPUT": "input.problem_statement",
-        "AGL_EVAL_META": "input.eval_meta",
         "ARBAS_AGENT_CONFIG": "input.arbas_agent_config",
         "AGL_RUN_NAME": "input.agl_run_name",
         "DATA_ID": "input.data_id",
@@ -143,6 +140,7 @@ def build_config(
         config.agentlightning.agl_key = agl_key
 
     model_path = str(config.actor_rollout_ref.model.path)
+    revision = OmegaConf.select(experiment, "experiment.model_revision")
     vllm_defaults = (
         {
             "tool_call_parser": "qwen3_coder",
@@ -156,6 +154,10 @@ def build_config(
         }
     )
     existing_vllm = OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm") or OmegaConf.create({})
+    if revision:
+        config.agentlightning.model_revision = str(revision)
+        config.agentlightning.model_name = model_path
+        vllm_defaults["served_model_name"] = [model_path]
     OmegaConf.update(
         config,
         "actor_rollout_ref.rollout.engine_kwargs.vllm",
@@ -170,7 +172,15 @@ def build_config(
         exp_full_name += f"_{run_name}"
     config.trainer.experiment_name = exp_full_name
     if os.environ.get("AGL_RUN_DIR"):
-        config.trainer.default_local_dir = str(Path(os.environ["AGL_RUN_DIR"]) / "checkpoints")
+        run_dir = Path(os.environ["AGL_RUN_DIR"])
+        config.trainer.default_local_dir = str(run_dir / "checkpoints")
+        settings = AgentSettings.model_validate(OmegaConf.to_container(experiment.agents, resolve=True))
+        if settings.agent_mode == "hierarchical" and settings.oracle.learn and settings.oracle.models:
+            if config.agentlightning.get("checkpoint_retention") and settings.oracle.checkpoint:
+                raise ValueError("Set oracle.checkpoint to null for training with run checkpoints")
+            config.agentlightning.oracle_state_path = str(run_dir / "oracle" / "linucb.pkl")
+    if stop_file := os.environ.get("ARBAS_STOP_FILE"):
+        config.agentlightning.stop_file = stop_file
 
     env_vars = OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars")
     if env_vars is not None and env_vars.get("MAX_JOBS") is not None:
@@ -228,6 +238,13 @@ def train(config: DictConfig, *, agent_config_json: str, run_name: str) -> None:
     log(f"  MAX_JOBS:     {os.environ.get('MAX_JOBS', 'unset')}")
 
     log("\n=== Start VERL training ===")
+    if revision := config.agentlightning.get("model_revision"):
+        from huggingface_hub import snapshot_download
+
+        model = config.actor_rollout_ref.model
+        log(f"Pinned model snapshot: {model.path}@{revision}")
+        model.path = snapshot_download(repo_id=str(model.path), revision=str(revision))
+
     ray_was_initialized = ray.is_initialized()
     if not ray_was_initialized:
         prepare_ray(config)

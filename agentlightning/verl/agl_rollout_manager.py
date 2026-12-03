@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json  # [multimodal-patch]
+import math
 import time
 import traceback
 import uuid
@@ -59,6 +60,8 @@ class EnqueuedRollout(BaseModel):
     sample_idx_in_step: int
     enqueue_time: float
     input: Any = None
+    retries: int = 0
+    episode_metrics: dict[str, float] = Field(default_factory=dict)
     # Server timestamps expose pod queue time and completion time.
     running_at: float | None = None
     finished_at: float | None = None
@@ -76,6 +79,7 @@ class CompletedRollout(BaseModel):
     running_at: float | None = None
     finished_at: float | None = None
     final_reward: float | None = None
+    episode_metrics: dict[str, float] = Field(default_factory=dict)
     triplets: list[Triplet] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     events: list[dict[str, Any]] = Field(default_factory=list)
@@ -268,12 +272,14 @@ class AglRolloutManagerBase:
         local_agent_class: str | None = None,
         local_env_map: dict[str, str] | None = None,
         k8s_job_template_path: str | None = None,
+        max_rollout_retries: int = 0,
     ) -> None:
         self._model = model
         self._step = step
         self._train_rollout_n = train_rollout_n
         self._poll_interval_seconds = poll_interval_seconds
         self._hooks = hooks
+        self._max_rollout_retries = max_rollout_retries
         self._rollout_config: dict[str, Any] = {"timeout_seconds": int(rollout_timeout_seconds)}
         if local_agent_class:
             self._rollout_config["local"] = {
@@ -343,7 +349,7 @@ class AglRolloutManagerBase:
             RolloutState.SUCCEEDED,
             RolloutState.FAILED,
         ):
-            enqueued_rollout.running_at = updated_at
+            enqueued_rollout.running_at = rollout.status.running_at or updated_at
         if state in TERMINAL_STATES:
             enqueued_rollout.finished_at = updated_at
 
@@ -513,6 +519,13 @@ class AglRolloutManagerBase:
             triplets[-1] = triplets[-1].model_copy(update={"reward": final_reward})
 
         metadata = rollout.metadata.model_dump()
+        episode_metrics = enqueued_rollout.episode_metrics.copy()
+        for event in reversed(raw_events):
+            if event.event_type == "episode_metrics":
+                for name, value in event.data.items():
+                    if isinstance(value, (int, float)) and math.isfinite(value):
+                        episode_metrics[name] = episode_metrics.get(name, 0) + value
+                break
         finished_at = enqueued_rollout.finished_at
         if finished_at is None:
             finished_at = rollout.status.updated_at
@@ -527,6 +540,7 @@ class AglRolloutManagerBase:
             running_at=enqueued_rollout.running_at,
             finished_at=finished_at,
             final_reward=final_reward,
+            episode_metrics=episode_metrics,
             triplets=triplets,
             metadata=metadata,
             events=[event.model_dump() for event in raw_events],
@@ -537,6 +551,30 @@ class AglRolloutManagerBase:
 
 
 class AglRolloutManager(AglRolloutManagerBase):
+    def _terminal_page(self, after: int) -> dict[str, Any]:
+        response = self.client.get("/api/rollouts/terminal", params={"after": after})
+        response.raise_for_status()
+        return response.json()
+
+    def _retry_rollout(self, previous: EnqueuedRollout, *, is_train: bool) -> EnqueuedRollout:
+        rollout_id = uuid.uuid4().hex
+        request = RolloutCreate(
+            rollout_id=rollout_id,
+            input=previous.input,
+            is_train=is_train,
+            config=cast(Any, self._rollout_config),
+        )
+        self.client.post_with_retry("/api/rollouts", json=[request.model_dump(mode="json", exclude_none=True)])
+        return previous.model_copy(
+            update={
+                "rollout_id": rollout_id,
+                "enqueue_time": time.time(),
+                "running_at": None,
+                "finished_at": None,
+                "retries": previous.retries + 1,
+            }
+        )
+
     def enqueue_and_wait_until_completed(
         self,
         data: dict[str, Any],
@@ -544,37 +582,49 @@ class AglRolloutManager(AglRolloutManagerBase):
         is_train: bool,
     ) -> list[CompletedRollout]:
         """Create rollouts, wait for completion, and return results."""
+        cursor = self._terminal_page(0)["total_terminal"]
         enqueued_rollouts = self._create_rollouts(data, is_train=is_train)
-        pending_rollouts = list(enqueued_rollouts)
+        pending = {rollout.rollout_id: rollout for rollout in enqueued_rollouts}
         completed_rollouts: list[CompletedRollout] = []
-        num_deleted = 0
         num_succeeded = 0
         num_failed = 0
         last_progress: tuple[int, int, int] | None = None
 
-        while len(completed_rollouts) < len(enqueued_rollouts):
-            # Delete prior completions before polling to bound server-side state.
-            for completed_rollout in completed_rollouts[num_deleted:]:
-                self._delete_rollout(completed_rollout.rollout_id)
-            num_deleted = len(completed_rollouts)
-
-            for enqueued_rollout in list(pending_rollouts):
-                rollout_id = enqueued_rollout.rollout_id
+        while pending:
+            page = self._terminal_page(cursor)
+            cursor = page["next_after"]
+            for item in page["items"]:
+                rollout_id = item["rollout_id"]
+                enqueued_rollout = pending.pop(rollout_id, None)
+                if enqueued_rollout is None:
+                    continue
                 rollout = self._get_rollout(rollout_id)
                 state = rollout.status.state
                 self._record_lifecycle_timestamps(enqueued_rollout, rollout)
-                if state not in TERMINAL_STATES:
-                    continue
-
-                pending_rollouts.remove(enqueued_rollout)
                 if state == RolloutState.SUCCEEDED:
-                    num_succeeded += 1
                     self._run_succeeded_hook(rollout)
                 elif state == RolloutState.FAILED:
-                    num_failed += 1
                     self._run_failed_hook(rollout)
 
-                completed_rollouts.append(self._build_completed_rollout(enqueued_rollout, rollout))
+                completed = self._build_completed_rollout(enqueued_rollout, rollout)
+                self._delete_rollout(rollout_id)
+                reward = completed.final_reward
+                if state == RolloutState.SUCCEEDED and reward is not None and math.isfinite(reward):
+                    num_succeeded += 1
+                elif enqueued_rollout.retries < self._max_rollout_retries:
+                    retry = self._retry_rollout(
+                        enqueued_rollout.model_copy(update={"episode_metrics": completed.episode_metrics}),
+                        is_train=is_train,
+                    )
+                    pending[retry.rollout_id] = retry
+                    print(f"AglRolloutManager: retrying {rollout_id} as {retry.rollout_id}")
+                    continue
+                elif self._max_rollout_retries or state != RolloutState.SUCCEEDED:
+                    completed.final_reward = None
+                    num_failed += 1
+                else:
+                    num_succeeded += 1
+                completed_rollouts.append(completed)
 
             progress = (len(completed_rollouts), num_succeeded, num_failed)
             if progress != last_progress:
@@ -584,13 +634,8 @@ class AglRolloutManager(AglRolloutManagerBase):
                 )
                 last_progress = progress
 
-            if pending_rollouts:
+            if pending and cursor >= page["total_terminal"]:
                 time.sleep(self._poll_interval_seconds)
-
-        # Delete whatever completed in the final round.
-        for completed_rollout in completed_rollouts[num_deleted:]:
-            self._delete_rollout(completed_rollout.rollout_id)
-
         return completed_rollouts
 
 

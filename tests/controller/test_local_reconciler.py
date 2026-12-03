@@ -132,7 +132,7 @@ async def test_shutdown_still_fails_running_rollout_without_local_process() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_terminal_patches", [0, 1, 2])
 @pytest.mark.parametrize("returncode", [-9, 0])
-async def test_timeout_reconciliation_retries_and_retains_process_record(
+async def test_timeout_reconciliation_retries_until_terminal_update_is_accepted(
     monkeypatch: pytest.MonkeyPatch,
     failed_terminal_patches: int,
     returncode: int,
@@ -156,11 +156,13 @@ async def test_timeout_reconciliation_retries_and_retains_process_record(
     spawn_for = AsyncMock(return_value=True)
     monkeypatch.setattr(reconciler, "_spawn_for", spawn_for)
 
-    for _ in range(failed_terminal_patches + 1):
+    for _ in range(failed_terminal_patches):
         await reconciler._reconcile_once()
+        assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    await reconciler._reconcile_once()
 
     assert item.killed
-    assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    assert rollout.rollout_id not in reconciler._rid_to_proc
     assert item.attempt_id == "attempt-1"
     process.wait.assert_awaited_once_with()
     killpg.assert_called_once_with(process.pid, signal.SIGKILL)
@@ -171,7 +173,7 @@ async def test_timeout_reconciliation_retries_and_retains_process_record(
 
     api.get.return_value = _response([])
     await reconciler._reconcile_once()
-    assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    assert rollout.rollout_id not in reconciler._rid_to_proc
 
 
 @pytest.mark.asyncio
@@ -184,7 +186,7 @@ async def test_timeout_reconciliation_retries_and_retains_process_record(
     ],
 )
 @pytest.mark.parametrize("failed_terminal_patches", [0, 1])
-async def test_unmarked_terminal_process_retries_and_retains_record(
+async def test_exited_process_record_is_released_after_update_is_accepted(
     returncode: int,
     expected: dict[str, str],
     failed_terminal_patches: int,
@@ -198,16 +200,18 @@ async def test_unmarked_terminal_process_retries_and_retains_record(
         _response({}),
     ]
 
-    for _ in range(failed_terminal_patches + 1):
+    for _ in range(failed_terminal_patches):
         await reconciler._reconcile_once()
+        assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    await reconciler._reconcile_once()
 
-    assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    assert rollout.rollout_id not in reconciler._rid_to_proc
     assert [call.kwargs["json"]["status"] for call in api.patch.await_args_list] == [expected] * (
         failed_terminal_patches + 1
     )
     api.get.return_value = _response([])
     await reconciler._reconcile_once()
-    assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    assert rollout.rollout_id not in reconciler._rid_to_proc
 
 
 @pytest.mark.asyncio
@@ -277,7 +281,7 @@ async def test_timeout_during_run_retries_original_reason_during_shutdown_withou
     await reconciler.run()
 
     assert events == ["reconcile", "kill", "reconcile"]
-    assert reconciler._rid_to_proc[rollout.rollout_id] is item
+    assert rollout.rollout_id not in reconciler._rid_to_proc
     process.wait.assert_awaited_once_with()
     assert [call.kwargs["json"]["status"] for call in api.patch.await_args_list] == [
         {"state": "failed", "error_message": "local subprocess timed out"},

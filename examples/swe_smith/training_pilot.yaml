@@ -1,0 +1,16 @@
+base: training.yaml
+
+experiment:
+  name: swe-smith-2b-pilot
+
+data:
+  max_train_instances: 4
+  train_batch_size: 2
+  shuffle: false
+
+actor_rollout_ref:
+  actor:
+    ppo_mini_batch_size: 1
+
+trainer:
+  save_freq: 1

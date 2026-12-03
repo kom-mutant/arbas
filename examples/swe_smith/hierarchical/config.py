@@ -41,6 +41,8 @@ class SandboxSettings(BaseModel):
     gateway_wait_s: float = Field(ge=0)
     obs_char_cap: int = Field(gt=0)
     f2p_only: bool
+    compress_traces: bool = False
+    image_cache_gib: int = Field(default=0, ge=0)
 
     @field_validator("memory")
     @classmethod
@@ -51,12 +53,13 @@ class SandboxSettings(BaseModel):
 class RewardSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    partial_credit: bool = False
     len_pen_t0: int = Field(ge=0)
     len_pen_lambda: float = Field(ge=0.0, le=1.0)
     prompt_pen_soft_start: int = Field(ge=0)
     prompt_pen_hard_cap: int = Field(gt=0)
     prompt_pen_max: float = Field(ge=0.0, le=1.0)
+    subagent_token_ref: int = Field(default=150_000, gt=0)
+    subagent_pen_max: float = Field(default=0.1, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _check_prompt_penalty_range(self) -> Self:
@@ -72,9 +75,11 @@ class OracleSettings(BaseModel):
     checkpoint: str | None = None
     cost_weight: float = Field(ge=0.0, le=1.0)
     cost_ref: float = Field(gt=0)
+    alpha_ucb: float = Field(default=0.3, ge=0.0, allow_inf_nan=False)
     learn: bool
     seed: int
     feedback: Literal["semantic", "episode"]
+    warmup_assignments: int = Field(default=2, ge=1)
 
     @field_validator("checkpoint")
     @classmethod
@@ -87,6 +92,9 @@ class OracleSettings(BaseModel):
 class AgentSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    agent_mode: Literal["hierarchical", "single"] = "hierarchical"
+    single_max_turns: int = Field(default=24, ge=1)
+    openrouter_prices: dict[str, tuple[float, float]] = Field(default_factory=dict)
     orchestrator: OrchestratorSettings
     subagent: SubagentSettings
     sandbox: SandboxSettings
@@ -113,9 +121,13 @@ def _subagent_key(settings: SubagentSettings, env: Mapping[str, str]) -> str:
 
 def resolve_worker_api_keys(settings: AgentSettings, env: Mapping[str, str]) -> tuple[str, str | None]:
     """Check worker credentials before launching local training."""
+    if settings.agent_mode == "single":
+        return "", None
     subagent_key = _subagent_key(settings.subagent, env)
     judge_key = env.get("JUDGE_API_KEY")
     uses_judge = bool(settings.oracle.models) and settings.oracle.feedback == "semantic"
+    if settings.judge.base_url == settings.subagent.base_url:
+        judge_key = judge_key or subagent_key
     if uses_judge and settings.judge.base_url.strip() and not judge_key:
         raise ValueError("Set JUDGE_API_KEY for the separate judge.base_url endpoint.")
     return subagent_key, judge_key
@@ -136,14 +148,15 @@ def load_config() -> Config:
     if not orchestrator_key:
         raise ValueError(f"Set {key_variable} for the orchestrator endpoint.")
 
+    subagent_key, judge_key = resolve_worker_api_keys(settings, env)
     return Config.model_validate(
         {
             **settings.model_dump(),
             "mode": env.get("AGL_ROLLOUT_MODE") or "inference",
             "orchestrator_base_url": direct_url or env["AGL_OPENAI_BASE_URL"],
             "orchestrator_api_key": orchestrator_key,
-            "subagent_api_key": _subagent_key(settings.subagent, env),
-            "judge_api_key": env.get("JUDGE_API_KEY"),
+            "subagent_api_key": subagent_key,
+            "judge_api_key": judge_key,
         }
     )
 

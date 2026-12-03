@@ -11,8 +11,8 @@ from openai import APIError, OpenAI, RateLimitError
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, ValidationError
 
-from .config import Config
-from .prompts import ORCHESTRATOR_PROMPT, PROFILE_PROMPTS, SUBAGENT_PROMPT
+from .config import Config, SandboxSettings
+from .prompts import ORCHESTRATOR_PROMPT, PROFILE_PROMPTS, SINGLE_AGENT_PROMPT, SUBAGENT_PROMPT
 from .sandbox import ContainerSandbox, render_observation
 from .types import (
     AgentRunResult,
@@ -21,11 +21,13 @@ from .types import (
     AssignTaskArgs,
     BashArgs,
     EditFileArgs,
+    FindFilesArgs,
     ModelSettings,
-    Profile,
     ReadFileArgs,
+    SearchCodeArgs,
     SwarmResult,
     TaskAssignment,
+    is_openrouter,
 )
 
 if TYPE_CHECKING:
@@ -39,7 +41,7 @@ class Orchestrator:
         self,
         config: Config,
         client: OpenAI,
-        subagent_client: OpenAI,
+        subagent_client: OpenAI | None,
         sandbox: ContainerSandbox,
         router: ModelRouter | None = None,
     ) -> None:
@@ -52,17 +54,33 @@ class Orchestrator:
         self._prev_tree: str | None = None
         self._workspace_files: list[str] | None = None
 
-    def assign_task(self, problem: str, profile: Profile, prompt: str, context: str = "") -> AssignmentResult:
+    def assign_task(self, problem: str, args: AssignTaskArgs, *, turn: int) -> AssignmentResult:
+        assert self.subagent_client is not None
+        profile = args.profile
         agent_name = f"{profile}_{len(self.assignments) + 1}"
         spec = AgentSpec(name=agent_name, profile=profile, system_prompt=PROFILE_PROMPTS[profile])
         worker = SubAgent(spec, self.subagent_client, self.config, self.sandbox)
-        assignment = TaskAssignment(agent_name=agent_name, prompt=prompt, context=context)
+        assignment = TaskAssignment(agent_name=agent_name, prompt=args.prompt, context=args.context)
         settings = (
-            self.router.select(problem, spec, assignment, self.config.subagent)
+            self.router.select(
+                problem,
+                spec,
+                assignment,
+                self.config.subagent,
+                turn=turn,
+                previous_assignments=self.assignments,
+                workspace_files=self._workspace_files,
+            )
             if self.router is not None
             else self.config.subagent
         )
-        result = worker.execute(problem, assignment, settings, workspace_files=self._workspace_files)
+        result = worker.execute(
+            problem,
+            assignment,
+            settings,
+            workspace_files=self._workspace_files,
+            prior_progress=self._prior_progress(),
+        )
         after_tree, self._workspace_files = _try_snapshot_tree(self.sandbox, f"after {agent_name}")
         if self._prev_tree is not None and after_tree is not None:
             result.step_diff_stat, result.step_patch = _try_diff_trees(
@@ -74,33 +92,59 @@ class Orchestrator:
         self.assignments.append(result)
         return result
 
+    def _prior_progress(self) -> list[dict[str, Any]]:
+        progress = []
+        remaining = 1600 - 2  # Account for the JSON array brackets.
+        for report in reversed(self.assignments):
+            item = {
+                "agent_name": report.agent_name,
+                "profile": report.profile,
+                "status": report.status,
+                "step_diff_stat": report.step_diff_stat[:240] if report.step_diff_stat else report.step_diff_stat,
+                "summary": report.summary[:350],
+            }
+            remaining -= len(json.dumps(item, ensure_ascii=False)) + 2
+            if remaining < 0:
+                break
+            progress.append(item)
+        return list(reversed(progress))
+
     def run(self, problem: str) -> SwarmResult:
         started = time.perf_counter()
-        self._prev_tree, self._workspace_files = _try_snapshot_tree(self.sandbox, "initial")
+        single = self.config.agent_mode == "single"
+        if not single:
+            self._prev_tree, self._workspace_files = _try_snapshot_tree(self.sandbox, "initial")
+        tool_names = tuple(_WORKER_TOOLS) if single else ("assign_task",)
+        tools = [_tool_schema(name, *_WORKER_TOOLS[name]) for name in tool_names] if single else ORCHESTRATOR_TOOLS
+        max_turns = self.config.single_max_turns if single else self.config.orchestrator.max_turns
         result = AgentRunResult(
-            agent_name="orchestrator",
+            agent_name="single" if single else "orchestrator",
             model=self.config.orchestrator.model,
             messages=[
-                {"role": "system", "content": ORCHESTRATOR_PROMPT},
+                {"role": "system", "content": SINGLE_AGENT_PROMPT if single else ORCHESTRATOR_PROMPT},
                 {"role": "user", "content": problem},
             ],
         )
         prefix: list[int] | None = [] if self.config.orchestrator.preserve_token_history else None
         new_messages_start = 0
-        for _ in range(self.config.orchestrator.max_turns):
+        for turn in range(max_turns):
+            reporting = not single and turn == max_turns - 1
+            if reporting:
+                result.messages.append({"role": "user", "content": _FINAL_REPORT})
             try:
                 response = _query(
                     self.client,
                     self.config.orchestrator,
                     result,
-                    ORCHESTRATOR_TOOLS,
+                    [] if reporting else tools,
                     self.config.sandbox.gateway_wait_s,
-                    parallel_tool_calls=False,
+                    single_tool_call=not single,
                     message_start=new_messages_start,
                     prompt_prefix_token_ids=prefix,
                 )
             except APIError as exc:
                 result.status, result.error = "failed", str(exc)
+                result.infrastructure_error = True
                 break
 
             choice = response.choices[0]
@@ -113,14 +157,25 @@ class Orchestrator:
                 completion = getattr(choice, "token_ids", None)
                 if prompt is None or completion is None:
                     result.status, result.error = "failed", "Gateway response omitted prompt or completion token IDs"
+                    result.infrastructure_error = True
                     break
                 prefix = prompt + completion
                 new_messages_start = len(result.messages)
 
             message = choice.message
             if message.tool_calls:
-                self._execute_tool_calls(problem, result, message.tool_calls)
-            elif _unparsed_call(choice, ("assign_task",)):
+                if reporting:
+                    _tool_error(result, "unexpected_call")
+                    result.error = "Tool call returned during final report"
+                    break
+                if single:
+                    _execute_workspace_calls(result, message.tool_calls, tool_names, self.sandbox, self.config.sandbox)
+                    _report_turn_budget(result, max_turns)
+                else:
+                    self._execute_tool_calls(problem, result, message.tool_calls)
+                    if result.infrastructure_error:
+                        break
+            elif _unparsed_call(choice, tool_names):
                 _tool_error(result, "unrecognized_call")
                 result.messages.append({"role": "user", "content": TOOL_RETRY})
             elif (message.content or "").strip():
@@ -128,7 +183,7 @@ class Orchestrator:
                 result.duration_s = time.perf_counter() - started
                 return SwarmResult(orchestrator=result, assignments=self.assignments)
             else:
-                result.messages.append({"role": "user", "content": "Continue delegating or provide a final answer."})
+                result.messages.append({"role": "user", "content": "Use a tool or provide a final answer."})
 
         result.summary = f"Stopped: {result.error or 'step limit reached'}."
         result.duration_s = time.perf_counter() - started
@@ -149,17 +204,25 @@ class Orchestrator:
             args = AssignTaskArgs.model_validate_json(call.function.arguments)
         except ValidationError as exc:
             _tool_error(result, "invalid_arguments")
-            _tool_reply(result, call, f"Invalid arguments: {exc}")
+            _tool_reply(result, call, f"Invalid assign_task arguments: {exc.errors(include_input=False)[0]['msg']}")
             return
-        report = self.assign_task(problem, args.profile, args.prompt, args.context)
+        report = self.assign_task(problem, args, turn=result.steps_taken)
+        if report.infrastructure_error:
+            result.status, result.error = "failed", report.error
+            result.infrastructure_error = True
+        patch = report.step_patch
+        if patch is not None and len(patch) > self.config.sandbox.obs_char_cap:
+            patch = patch[: self.config.sandbox.obs_char_cap] + "\n[diff truncated]"
         output = {
             "agent_name": report.agent_name,
             "profile": args.profile,
             "status": report.status,
             "step_diff_stat": report.step_diff_stat,
+            "step_patch": patch,
             "workspace_files": self._workspace_files,
-            "summary": report.summary,
+            "summary": report.summary[:1200],
             "error": report.error,
+            "turns_remaining": self.config.orchestrator.max_turns - result.steps_taken,
         }
         _tool_reply(result, call, json.dumps(output, ensure_ascii=False))
 
@@ -177,9 +240,11 @@ class SubAgent:
         assignment: TaskAssignment,
         settings: ModelSettings,
         workspace_files: list[str] | None = None,
+        *,
+        prior_progress: list[dict[str, Any]] | None = None,
     ) -> AssignmentResult:
         started = time.perf_counter()
-        tool_names = tuple(_WORKER_TOOLS) if self.spec.profile == "fix" else ("read_file", "bash")
+        tool_names = tuple(_WORKER_TOOLS) if self.spec.profile == "fix" else (*_READ_TOOLS, "bash")
         tools = [_tool_schema(name, *_WORKER_TOOLS[name]) for name in tool_names]
         payload: dict[str, Any] = {
             "original_issue": problem,
@@ -188,43 +253,50 @@ class SubAgent:
         }
         if workspace_files is not None:
             payload["workspace_files"] = workspace_files
+        if prior_progress:
+            payload["prior_progress"] = prior_progress
 
         result = AssignmentResult(
             agent_name=self.spec.name,
             model=settings.model,
             assignment=assignment,
+            profile=self.spec.profile,
             messages=[
                 {"role": "system", "content": SUBAGENT_PROMPT + "\n" + self.spec.system_prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         )
         max_steps = self.config.subagent.max_steps
+        used_length_recovery = False
         for step in range(max_steps):
             reporting = step == max_steps - 1
             if reporting:
-                result.messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Your action budget is exhausted. Return your final report now, without tool calls. "
-                            "Summarize findings, file changes, checks actually run and unfinished work "
-                            "from this conversation."
-                        ),
-                    }
-                )
+                result.messages.append({"role": "user", "content": _FINAL_REPORT})
             try:
                 response = _query(
                     self.client,
                     settings,
                     result,
                     [] if reporting else tools,
-                    parallel_tool_calls=not reporting,
+                    price=self.config.openrouter_prices.get(settings.model),
                 )
             except APIError as exc:
                 result.status, result.error = "failed", str(exc)
+                result.infrastructure_error = True
                 break
 
             choice = response.choices[0]
+            if choice.finish_reason == "length" and not used_length_recovery and step < max_steps - 2:
+                used_length_recovery = True
+                # The cutoff can leave partial tool calls that have no result to send back.
+                result.messages.pop()
+                result.messages.append(
+                    {
+                        "role": "user",
+                        "content": "Output limit reached. Make one short tool call or give a brief final report.",
+                    }
+                )
+                continue
             if choice.finish_reason not in ("stop", "tool_calls"):
                 result.status, result.error = "failed", f"Incomplete response: {choice.finish_reason}"
                 break
@@ -235,7 +307,8 @@ class SubAgent:
                 result.error = "Tool call returned during final report"
                 break
             if message.tool_calls:
-                self._execute_tool_calls(result, message.tool_calls, tool_names)
+                _execute_workspace_calls(result, message.tool_calls, tool_names, self.sandbox, self.config.sandbox)
+                _report_turn_budget(result, max_steps, reserve_report=True)
             elif _unparsed_call(choice, tool_names):
                 _tool_error(result, "unrecognized_call")
                 result.messages.append({"role": "user", "content": TOOL_RETRY})
@@ -251,52 +324,78 @@ class SubAgent:
         result.duration_s = time.perf_counter() - started
         return result
 
-    def _execute_tool_calls(self, result: AssignmentResult, calls: list[Any], tool_names: tuple[str, ...]) -> None:
-        if len(calls) > 1 and (
-            len(calls) > _MAX_READ_BATCH or any(call.function.name != "read_file" for call in calls)
-        ):
-            _tool_error(result, "multiple_calls")
-            message = f"Only read_file may be batched (up to {_MAX_READ_BATCH} per turn)."
-            for call in calls:
-                _tool_reply(result, call, message + " Call other tools one at a time.")
-            return
 
+def _execute_workspace_calls(
+    result: AgentRunResult,
+    calls: list[Any],
+    tool_names: tuple[str, ...],
+    sandbox: ContainerSandbox,
+    settings: SandboxSettings,
+) -> None:
+    if len(calls) > 1 and (
+        len(calls) > _MAX_READ_BATCH or any(call.function.name not in _READ_TOOLS for call in calls)
+    ):
+        _tool_error(result, "multiple_calls")
+        message = f"Only read-only tools ({', '.join(_READ_TOOLS)}) may be batched, up to {_MAX_READ_BATCH} per turn."
         for call in calls:
-            self._execute_single_call(result, call, tool_names)
+            _tool_reply(result, call, message + " Call other tools one at a time.")
+        return
 
-    def _execute_single_call(self, result: AssignmentResult, call: Any, tool_names: tuple[str, ...]) -> None:
-        name = call.function.name
-        if name not in tool_names:
-            _tool_error(result, "unknown_tool")
-            _tool_reply(result, call, f"Unknown tool {name!r}; available tools: {', '.join(tool_names)}.")
-            return
+    # Keep one or two reads at full size, then split the same budget across larger batches.
+    max_chars = min(settings.obs_char_cap, max(1, 2 * settings.obs_char_cap // len(calls)))
+    for call in calls:
+        _execute_workspace_call(result, call, tool_names, sandbox, settings.cmd_timeout, max_chars)
 
-        arguments, _ = _WORKER_TOOLS[name]
-        try:
-            args = arguments.model_validate_json(call.function.arguments)
-        except ValidationError as exc:
-            _tool_error(result, "invalid_arguments")
-            _tool_reply(result, call, f"Invalid arguments: {exc}")
-            return
 
-        if isinstance(args, ReadFileArgs):
-            output, rc = self.sandbox.read_file(
-                args.path, args.start_line, args.end_line, max_chars=self.config.sandbox.obs_char_cap
-            )
-        elif isinstance(args, EditFileArgs):
-            output, rc = self.sandbox.edit_file(args.path, args.old_str, args.new_str)
-        else:
-            output, rc = self.sandbox.run_bash(args.command, self.config.sandbox.cmd_timeout)
-            output = f"Command: {args.command}\n" + render_observation(rc, output, self.config.sandbox.obs_char_cap)
+def _execute_workspace_call(
+    result: AgentRunResult,
+    call: Any,
+    tool_names: tuple[str, ...],
+    sandbox: ContainerSandbox,
+    cmd_timeout: int,
+    max_chars: int,
+) -> None:
+    name = call.function.name
+    if name not in tool_names:
+        _tool_error(result, "unknown_tool")
+        _tool_reply(result, call, f"Unknown tool {name!r}; available tools: {', '.join(tool_names)}.")
+        return
 
-        if rc != 0:
-            _tool_error(result, "command_failed")
-        _tool_reply(result, call, output)
+    arguments, _ = _WORKER_TOOLS[name]
+    try:
+        args = arguments.model_validate_json(call.function.arguments)
+    except ValidationError as exc:
+        _tool_error(result, "invalid_arguments")
+        _tool_reply(result, call, f"Invalid {name} arguments: {exc.errors(include_input=False)[0]['msg']}")
+        return
+
+    if isinstance(args, FindFilesArgs):
+        output, rc = sandbox.find_files(args.pattern, args.path, max_chars=max_chars)
+    elif isinstance(args, SearchCodeArgs):
+        output, rc = sandbox.search_code(args.query, args.path, args.file_glob, max_chars=max_chars)
+    elif isinstance(args, ReadFileArgs):
+        output, rc = sandbox.read_file(args.path, args.start_line, args.end_line, max_chars=max_chars)
+    elif isinstance(args, EditFileArgs):
+        output, rc = sandbox.edit_file(args.path, args.old_str, args.new_str, max_chars=max_chars)
+    else:
+        output, rc = sandbox.run_bash(args.command, cmd_timeout)
+        output = f"Command: {args.command}\n" + render_observation(rc, output, max_chars)
+
+    if rc != 0:
+        _tool_error(result, "command_failed")
+    _tool_reply(result, call, output)
 
 
 _MAX_READ_BATCH = 4
+_READ_TOOLS = ("find_files", "search_code", "read_file")
+_FINAL_REPORT = (
+    "Your action budget is exhausted. Return a short final report without tool calls. "
+    "Include findings, changed files, checks actually run, and any remaining work."
+)
 
 _WORKER_TOOLS = {
+    "find_files": (FindFilesArgs, "Find repository files matching a glob."),
+    "search_code": (SearchCodeArgs, "Find literal text in files up to 2 MiB. Returns file:line and a short excerpt."),
     "read_file": (
         ReadFileArgs,
         f"Read numbered lines from a repository file. Batch up to {_MAX_READ_BATCH} reads per turn.",
@@ -345,13 +444,17 @@ def _query(
     tools: list[dict[str, Any]],
     gateway_wait: float = 0,
     *,
-    parallel_tool_calls: bool = False,
+    single_tool_call: bool = False,
     message_start: int = 0,
     prompt_prefix_token_ids: list[int] | None = None,
+    price: tuple[float, float] | None = None,
 ) -> ChatCompletion:
-    request = settings.request_kwargs()
+    base_url = str(client.base_url)
+    request = settings.request_kwargs(base_url=base_url)
     if tools:
-        request.update(tools=tools, parallel_tool_calls=parallel_tool_calls)
+        request["tools"] = tools
+        if single_tool_call and not is_openrouter(base_url):
+            request["parallel_tool_calls"] = False
     if prompt_prefix_token_ids:
         request.setdefault("extra_body", {})["prompt_prefix_token_ids"] = prompt_prefix_token_ids
 
@@ -367,9 +470,11 @@ def _query(
             if delay is None or remaining <= 0:
                 raise
             time.sleep(min(delay, remaining))
-    result.usage.add(response.usage)
+    result.usage.add(response.usage, price)
     result.steps_taken += 1
     choice = response.choices[0]
+    if content := choice.message.content:
+        choice.message.content = re.sub(r"<\|im_end\|>\s*$", "", content)
     result.messages.append(
         choice.message.model_dump(
             mode="json",
@@ -382,6 +487,11 @@ def _query(
 
 def _tool_reply(result: AgentRunResult, call: Any, output: str) -> None:
     result.messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
+
+
+def _report_turn_budget(result: AgentRunResult, max_turns: int, *, reserve_report: bool = False) -> None:
+    remaining = max_turns - result.steps_taken - int(reserve_report)
+    result.messages[-1]["content"] += f"\n[Tool turns remaining: {remaining}]"
 
 
 def _tool_error(result: AgentRunResult, kind: str) -> None:

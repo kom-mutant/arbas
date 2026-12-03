@@ -153,6 +153,7 @@ class RolloutLifecycleStatus(BaseModel):
     version: int = 1
     created_at: float
     updated_at: float
+    running_at: float | None = None
 
 
 class RolloutStatusPatch(BaseModel):

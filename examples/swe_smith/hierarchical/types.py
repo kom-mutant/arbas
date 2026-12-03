@@ -1,8 +1,13 @@
 from typing import Any, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Profile = Literal["research", "fix", "verify"]
+
+
+def is_openrouter(base_url: str) -> bool:
+    return urlsplit(base_url).hostname == "openrouter.ai"
 
 
 class ModelSettings(BaseModel):
@@ -11,7 +16,7 @@ class ModelSettings(BaseModel):
     max_tokens: int
     reasoning: dict[str, Any] | None = None
 
-    def request_kwargs(self) -> dict[str, Any]:
+    def request_kwargs(self, *, base_url: str) -> dict[str, Any]:
         params: dict[str, Any] = {
             "model": self.model,
             "temperature": self.temperature,
@@ -19,6 +24,12 @@ class ModelSettings(BaseModel):
         }
         if self.reasoning is not None:
             params["extra_body"] = {"reasoning": self.reasoning}
+        if is_openrouter(base_url):
+            params.setdefault("extra_body", {})["provider"] = {
+                "require_parameters": True,
+                "sort": "price",
+                "quantizations": ["bf16", "fp16", "fp8", "mxfp8", "unknown"],
+            }
         return params
 
 
@@ -39,8 +50,10 @@ class TokenUsage(BaseModel):
     completion_tokens: int = 0
     total_tokens: int = 0
     max_prompt_tokens: int = 0
+    cost_usd: float = 0.0
+    cost_estimated: bool = False
 
-    def add(self, usage: Any) -> None:
+    def add(self, usage: Any, price: tuple[float, float] | None = None) -> None:
         if usage is not None:
             prompt = usage.prompt_tokens or 0
             completion = usage.completion_tokens or 0
@@ -49,6 +62,11 @@ class TokenUsage(BaseModel):
             self.completion_tokens += completion
             self.total_tokens += total
             self.max_prompt_tokens = max(self.max_prompt_tokens, prompt)
+            if (cost := getattr(usage, "cost", None)) is not None:
+                self.cost_usd += float(cost)
+            elif price is not None:
+                self.cost_usd += (prompt * price[0] + completion * price[1]) / 1_000_000
+                self.cost_estimated = True
 
 
 class Judgment(BaseModel):
@@ -67,6 +85,7 @@ class AgentRunResult(BaseModel):
     summary: str = ""
     status: Literal["completed", "failed", "step_limit"] = "step_limit"
     error: str | None = None
+    infrastructure_error: bool = False
     steps_taken: int = 0
     duration_s: float = 0.0
     usage: TokenUsage = Field(default_factory=TokenUsage)
@@ -76,6 +95,7 @@ class AgentRunResult(BaseModel):
 
 class AssignmentResult(AgentRunResult):
     assignment: TaskAssignment | None = None
+    profile: Profile | None = None
     step_patch: str | None = None
     step_diff_stat: str | None = None
     judgment: Judgment | None = None
@@ -87,8 +107,6 @@ class SwarmResult(BaseModel):
 
 
 class AssignTaskArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     profile: Profile = Field(description="Worker role: research, fix, or verify.")
     prompt: str = Field(
         min_length=1,
@@ -107,16 +125,33 @@ class AssignTaskArgs(BaseModel):
         return value
 
 
+class FindFilesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pattern: str = Field(
+        min_length=1, description="Filename or repository-relative glob, e.g. '*.py' or 'src/*/views.py'."
+    )
+    path: str = Field(default=".", min_length=1, description="Directory to search within the repository.")
+
+
+class SearchCodeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, pattern=r"^[^\r\n]+$", description="Literal text to find within a single line.")
+    path: str = Field(default=".", min_length=1, description="Repository-relative file or directory to search.")
+    file_glob: str | None = Field(default=None, min_length=1, description="Only search files matching this glob.")
+
+
 class ReadFileArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     path: str = Field(min_length=1, description="Repository-relative file path to read.")
     start_line: int = Field(default=1, ge=1, description="1-indexed first line to read.")
-    end_line: int = Field(default=120, ge=1, description="1-indexed last line to read (inclusive, max 150 lines).")
+    end_line: int | None = Field(default=None, ge=1, description="Last line, inclusive. Defaults to a 120-line window.")
 
     @model_validator(mode="after")
     def _check_line_range(self) -> Self:
-        if self.end_line < self.start_line:
+        if self.end_line is not None and self.end_line < self.start_line:
             raise ValueError("end_line must be >= start_line")
         return self
 

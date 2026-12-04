@@ -117,13 +117,10 @@ dev = [
 # and ~2.3GB of CUDA runtime is skipped. This is not a training environment --
 # install verl against the GPU torch build of your choice for that.
 #
-# Upper bound is deliberate: verl 0.9.0 renamed main_ppo.TaskRunner to
-# TaskRunnerV1 (the old name moved to main_ppo_v0) and dropped
-# create_rl_sampler, both of which entrypoint.py imports. auto_await landed in
-# 0.7.1, so that is the floor.
+# Use the same veRL and PyTorch releases as the CUDA training environment.
 verl-cpu = [
-    "verl>=0.7.1,<0.9.0",
-    "torch",
+    "verl==0.9.1",
+    "torch==2.11.0",
     "ray",
     "tensordict",
     "datasets",

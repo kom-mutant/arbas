@@ -44,10 +44,15 @@ bash examples/swe_smith/setup_training.sh --verified
 ```
 
 
-Первый вызов синхронизирует `.venv` на Python 3.12 с `requirements.txt`
-и собирает VERL 0.8.0 с патчем FP8 для Qwen3.5. Второй ставит
-`swebench==5.0.2` из `verified-requirements.txt` в `.venv-verified`.
-Для пересборки lockfile обучения используется `setup_training.sh --lock`.
+Первый вызов синхронизирует `.venv` на Python 3.12 с `requirements.txt`.
+Стек обучения использует PyTorch 2.11.0 и vLLM 0.24.0, оба с CUDA 12.9,
+и Transformers 5.10.4. veRL 0.9.1 собирается из архива PyPI с проверкой
+SHA-256 и локальным патчем для FP8 Qwen3.5, изоляции сокетов между запусками
+и передачи ошибок vLLM тренеру.
+
+Второй вызов ставит `swebench==5.0.2` из `verified-requirements.txt`
+в `.venv-verified`. При изменении зависимостей обучения обновите
+`requirements.in` и пересоберите lockfile через `setup_training.sh --lock`.
 Команда пересборки lockfile Verified записана в его заголовке.
 
 Храните `OPENROUTER_API_KEY` для режима `hierarchical` и `WANDB_API_KEY`
@@ -55,6 +60,8 @@ bash examples/swe_smith/setup_training.sh --verified
 OpenRouter. Для `single` нужен только ключ W&B. При уже выполненном
 `wandb login` можно использовать сохранённую авторизацию.
 `WANDB_MODE=offline` включает запись метрик без отправки в W&B.
+Имя запуска в W&B совпадает с именем каталога эксперимента. При возобновлении
+из того же каталога метрики продолжают записываться в тот же запуск W&B.
 
 ## Пилоты на Slurm
 

@@ -1,52 +1,222 @@
---- a/setup.py
-+++ b/setup.py
-@@ -32 +32 @@
--    "numpy<2.0.0",
-+    "numpy>=2.0.0",
-@@ -41 +41 @@
--    "transformers",
-+    "transformers!=5.6.0",
---- a/verl/protocol.py
-+++ b/verl/protocol.py
-@@ -217 +217 @@
--        non_tensor[key] = np.reshape(val, newshape=(new_batch_size, -1, *val.shape[1:]))
-+        non_tensor[key] = np.reshape(val, (new_batch_size, -1, *val.shape[1:]))
-@@ -236 +236 @@
--        non_tensor_new[key] = np.reshape(val, newshape=(batch_size, *val.shape[batch_dims:]))
-+        non_tensor_new[key] = np.reshape(val, (batch_size, *val.shape[batch_dims:]))
 --- a/verl/version/version
 +++ b/verl/version/version
 @@ -1 +1 @@
--0.8.0
-+0.8.0+arbas.4
+-0.9.1
++0.9.1+arbas.1
+--- a/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py
++++ b/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py
+@@ -17,6 +17,7 @@
+ Not recommended depending on vllm for this file.
+ """
+
++import asyncio
+ import logging
+ import os
+ from multiprocessing import shared_memory
+@@ -24,6 +25,7 @@
+
+ import torch
+ import zmq
++import zmq.asyncio
+ from torch.multiprocessing.reductions import reduce_tensor
+
+ from verl.utils.device import get_device_id, get_device_name, get_torch_device, is_support_ipc
+@@ -94,23 +96,33 @@
+         self.bucket_size = int(bucket_size_mb) << 20
+         self.use_shm = use_shm
+
+-        self.zmq_context = zmq.Context.instance()
++        self.zmq_context = zmq.asyncio.Context.instance()
+         self.socket = None
+         self.buffer = None
+         self.shm = None
+
+-    async def async_send_weights(self, weights):
+-        """
+-        Send weights to the receiver. Accepts a sync generator or async iterator.
+-
+-        Args:
+-            weights: Generator or async iterator yielding (name, tensor) pairs
+-        """
++    async def async_send_weights(self, weights, receiver=None):
++        """Send weights and observe receiver RPC failures while waiting for bucket ACKs."""
++        if receiver is None:
++            await self._send_weights(weights)
++            return
++
++        receive_task = asyncio.ensure_future(receiver)
++        send_task = asyncio.create_task(self._send_weights(weights))
++        try:
++            await asyncio.gather(send_task, receive_task)
++        finally:
++            for task in (send_task, receive_task):
++                if not task.done():
++                    task.cancel()
++            await asyncio.gather(send_task, receive_task, return_exceptions=True)
++
++    async def _send_weights(self, weights):
+         from verl.workers.rollout.utils import ensure_async_iterator
+
+         try:
+             self._init_socket()
+-            self._init_buffer()
++            await self._init_buffer()
+
+             # send bucket weights
+             offset = 0
+@@ -132,8 +144,8 @@
+                 # fill the tensor bucket
+                 if offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
+                     get_torch_device().synchronize()
+-                    self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
+-                    self.socket.recv()
++                    await self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
++                    await self.socket.recv()
+                     bucket_meta = {}
+                     offset = 0
+
+@@ -142,7 +154,7 @@
+                         f"Weight {name}({weight.shape}, {weight.dtype}) is too large to fit in the bucket."
+                         f"Please increase rollout.update_weights_bucket_megabytes({self.bucket_size_mb} MB)."
+                     )
+-                    self._direct_send_large_weight(name, weight)
++                    await self._direct_send_large_weight(name, weight)
+                     continue
+
+                 bucket_meta[name] = {
+@@ -160,8 +172,8 @@
+             # send the last bucket
+             name = weight = None
+             get_torch_device().synchronize()
+-            self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
+-            self.socket.recv()
++            await self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
++            await self.socket.recv()
+         finally:
+             self._cleanup()
+
+@@ -176,32 +188,29 @@
+         self.socket = self.zmq_context.socket(zmq.REQ)
+         self.socket.bind(self.zmq_handle)
+
+-    def _init_buffer(self):
++    async def _init_buffer(self):
+         """build communication buffer"""
+-        buffer, shm = None, None
+         if not self.use_shm:
+-            buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
+-            handle = reduce_tensor(buffer)
+-            self.socket.send_pyobj(handle)
++            self.buffer = torch.empty(
++                self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}"
++            )
++            comm_metadata = reduce_tensor(self.buffer)
+         else:
+             import uuid
+
+             # Create unique name for shared memory
+             shm_name = f"verl_weights_{uuid.uuid4().hex}"
+-            shm = create_shared_memory(self.bucket_size, shm_name)
+-            buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
+-
++            self.shm = create_shared_memory(self.bucket_size, shm_name)
++            self.buffer = torch.frombuffer(self.shm.buf, dtype=torch.uint8)
+             comm_metadata = {"name": shm_name, "size": self.bucket_size}
+-            self.socket.send_pyobj(comm_metadata)
+-
+-        self.socket.recv()
+-        self.buffer = buffer
+-        self.shm = shm
++
++        await self.socket.send_pyobj(comm_metadata)
++        await self.socket.recv()
+
+     def _cleanup(self):
+         """clean up"""
+         if self.socket is not None:
+-            self.socket.close()
++            self.socket.close(linger=0)
+             self.socket = None
+         if self.zmq_handle.startswith("ipc://"):
+             ipc_path = self.zmq_handle[len("ipc://") :]
+@@ -220,7 +229,7 @@
+             get_torch_device().ipc_collect()
+         get_torch_device().empty_cache()
+
+-    def _direct_send_large_weight(self, name: str, weight: torch.Tensor):
++    async def _direct_send_large_weight(self, name: str, weight: torch.Tensor):
+         """Send a weight larger than the bucket size via cuda ipc or share memory."""
+         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
+         # TODO: support fallback to shared memory
+@@ -233,8 +242,8 @@
+             "offset": 0,
+             "handle": handle,
+         }
+-        self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
+-        self.socket.recv()
++        await self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
++        await self.socket.recv()
+
+
+ class BucketedWeightReceiver:
 --- a/verl/workers/rollout/vllm_rollout/vllm_rollout.py
 +++ b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
-@@ -103,3 +103,2 @@
+@@ -133,12 +133,12 @@
+         # when CUDA_VISIBLE_DEVICES differs between processes (common on ROCm/AMD).
+         # Must use node-local rank (not rollout_rank) so it matches vLLM worker's
+         # local_rank on every node. Include replica_rank to avoid collisions when
 -        # multiple replicas share a node, and the Ray job id so two independent
 -        # verl jobs on the same host (or a new run after a crashed one with a
 -        # stale socket file) cannot collide on the shared /tmp namespace.
 +        # multiple replicas share a node. Independent Ray instances can reuse
 +        # the same job id, so use the private directory from the launcher.
-@@ -108 +107,2 @@
+         local_rank = self.rollout_rank % local_world_size
+         job_id = ray.get_runtime_context().get_job_id()
 -        self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
 +        ipc_dir = os.environ.get("VERL_WEIGHT_TRANSFER_IPC_DIR", "/tmp")
 +        self.zmq_handle = f"ipc://{ipc_dir}/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
+
+         self.use_shm = not is_support_ipc()
+         self._delta_weight_transfer_engine_initialized = False
+@@ -238,10 +238,7 @@
+             bucket_size_mb=bucket_size_mb,
+             use_shm=self.use_shm,
+         )
+-        await sender.async_send_weights(weights)
+-
+-        if future is not None:
+-            await future
++        await sender.async_send_weights(weights, receiver=future)
+
+         # reset caches after updating weights
+         if self._has_server:
+@@ -297,9 +294,7 @@
+                 bucket_size_mb=self.config.checkpoint_engine.update_weights_bucket_megabytes,
+                 use_shm=False,
+             )
+-            await sender.async_send_weights(iter(flush_tensors))
+-            if receiver_future is not None:
+-                await receiver_future
++            await sender.async_send_weights(iter(flush_tensors), receiver=receiver_future)
+
+         await send_flush(list(first_named_tensors))
+         async for named_tensors, is_last in flushes:
 --- a/verl/workers/rollout/vllm_rollout/utils.py
 +++ b/verl/workers/rollout/vllm_rollout/utils.py
-@@ -294,4 +294,2 @@
--        avoids collisions when multiple replicas share the same node, and is
--        unique per Ray job to avoid cross-job collisions on shared hosts. The
--        job id is forwarded by the vLLMHttpServer actor as VERL_RAY_JOB_ID and
--        inherited by this vLLM worker subprocess.
-+        and avoids collisions when multiple replicas share the same node. The
-+        vLLMHttpServer actor forwards VERL_RAY_JOB_ID to this worker subprocess.
-@@ -301 +299,2 @@
--        return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{self.local_rank}.sock"
+@@ -428,7 +428,8 @@
+         local_rank = _resolve_vllm_weight_sync_local_rank(self.local_rank, parallel_config)
+         trainer_rank_base = os.environ.get("VERL_ZMQ_BASE_TRAINER_RANK")
+         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
+-        return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
 +        ipc_dir = os.environ.get("VERL_WEIGHT_TRANSFER_IPC_DIR", "/tmp")
-+        return f"ipc://{ipc_dir}/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{self.local_rank}.sock"
++        return f"ipc://{ipc_dir}/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
+
+     def update_verl_delta_weights(self, update_info: dict) -> None:
+         """Add this worker's IPC endpoint and forward the delta update to vLLM."""
 --- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
 +++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
-@@ -890,8 +890,18 @@
+@@ -1242,17 +1242,27 @@
+                 raise ValueError(f"Currently only support {_SUPPORTED_QUANTIZATION} quantization, got: {quantization}")
 
              if quantization == "fp8":
 -                # Ignore MoE router layers for FP8 quantization
@@ -69,16 +239,19 @@
 +                ignored_layers.extend(f"{layer_prefix}.{layer}.mlp.gate" for layer in range(num_hidden_layers))
 
                  FP8_BLOCK_QUANT_KWARGS = {
-@@ -900,5 +900,5 @@
+                     "activation_scheme": "dynamic",
+                     "fmt": "e4m3",
                      "quant_method": "fp8",
                      "weight_block_size": [128, 128],
 -                    "ignored_layers": all_mlp_gate_layers,
 +                    "ignored_layers": ignored_layers,
                  }
                  hf_overrides["quantization_config"] = dict(FP8_BLOCK_QUANT_KWARGS)
---- a/verl/utils/vllm/vllm_fp8_utils.py
-+++ b/verl/utils/vllm/vllm_fp8_utils.py
-@@ -60,4 +60,11 @@
+                 # Will remove the patch after vllm support on-the-fly quant for rollout natively.
+--- a/verl/utils/vllm/vllm_quant_utils.py
++++ b/verl/utils/vllm/vllm_quant_utils.py
+@@ -162,6 +162,13 @@
+
 
  def get_module_from_param_name(model, name: str):
 +    # Inspect the same module that vLLM will target when it loads the weight.
@@ -90,3 +263,4 @@
 +        name = mapped_names[0]
      # Split the name into parts (e.g., 'layers', '0', 'self_attn', 'q_proj', 'weight')
      # The module path is all but the last part (the parameter's own name)
+     path_parts = name.split(".")

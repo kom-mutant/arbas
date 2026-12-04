@@ -22,16 +22,15 @@ DATA_SOURCE = "swe_smith"
 
 def main() -> None:
     args, config_overrides = parse_args()
-    run_name = args.run_name or "run"
     experiment = resolve_experiment(args.config, config_overrides)
     agent_config_json = build_agent_config(experiment)
     config = build_config(
         config_path=experiment,
         agl_base_url=args.agl_base_url,
         agl_key=args.agl_key,
-        run_name=run_name,
+        run_name=args.run_name,
     )
-    train(config, agent_config_json=agent_config_json, run_name=run_name)
+    train(config, agent_config_json=agent_config_json, run_name=config.trainer.experiment_name)
 
 
 def log(message: str) -> None:
@@ -165,12 +164,7 @@ def build_config(
         merge=False,
     )
 
-    rollout_mode = config.actor_rollout_ref.rollout.mode
-    strategy = str(OmegaConf.select(config, "actor_rollout_ref.actor.strategy") or "fsdp")
-    exp_full_name = f"{experiment_name}_{rollout_mode}_{Path(model_path).name}_{strategy}"
-    if run_name:
-        exp_full_name += f"_{run_name}"
-    config.trainer.experiment_name = exp_full_name
+    config.trainer.experiment_name = run_name or experiment_name
     if os.environ.get("AGL_RUN_DIR"):
         run_dir = Path(os.environ["AGL_RUN_DIR"])
         config.trainer.default_local_dir = str(run_dir / "checkpoints")

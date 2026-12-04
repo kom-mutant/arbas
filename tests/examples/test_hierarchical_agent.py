@@ -1645,8 +1645,8 @@ def test_training_config_settings(tmp_path):
     config = build_config(config_path=config_path)
 
     assert config.actor_rollout_ref.model.path == settings.actor_rollout_ref.model.path
-    assert config.actor_rollout_ref.model.lora_rank == settings.actor_rollout_ref.model.lora_rank
-    assert config.actor_rollout_ref.model.lora.merge == settings.actor_rollout_ref.model.lora.merge
+    assert config.actor_rollout_ref.model.lora_rank == settings.actor_rollout_ref.model.lora_rank == 0
+    assert config.actor_rollout_ref.rollout.quantization == settings.actor_rollout_ref.rollout.quantization == "fp8"
     assert config.actor_rollout_ref.rollout.n == settings.actor_rollout_ref.rollout.n
     assert config.actor_rollout_ref.rollout.engine_kwargs.vllm.gdn_prefill_backend == "triton"
     assert (
@@ -1659,15 +1659,17 @@ def test_training_config_settings(tmp_path):
     assert config.agentlightning.trace_aggregator.trajectory_max_response_length == config.data.max_response_length
     assert "agents" not in config
     assert "experiment" not in config
-    assert config.trainer.experiment_name.endswith("_fsdp")
+    assert config.trainer.experiment_name == settings.experiment.name
 
     overridden = build_config(
+        run_name="arbas-pilot-4tasks",
         config_overrides=[
             "actor_rollout_ref.actor.strategy=fsdp2",
             "ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS=8",
         ]
     )
-    assert overridden.trainer.experiment_name.endswith("_fsdp2")
+    assert overridden.trainer.experiment_name == "arbas-pilot-4tasks"
+    assert overridden.actor_rollout_ref.actor.strategy == "fsdp2"
     assert overridden.ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS == "8"
 
 

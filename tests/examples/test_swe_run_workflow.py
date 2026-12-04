@@ -137,7 +137,7 @@ def test_settings_reach_agent_config_and_survive_arrow_serialization(tmp_path):
             "ARBAS_AGENT_CONFIG": agent_config_json,
             "AGL_OPENAI_BASE_URL": "https://gateway.invalid/v1",
             "AGL_KEY": "gateway-secret",
-            "POLZA_API_KEY": "polza-secret",
+            "OPENROUTER_API_KEY": "openrouter-secret",
         },
         clear=True,
     ):
@@ -150,7 +150,7 @@ def test_settings_reach_agent_config_and_survive_arrow_serialization(tmp_path):
     assert config.oracle.models == ["test/model-a", "test/model-b"]
     assert config.oracle.checkpoint is None
     assert config.sandbox.f2p_only is True
-    assert config.judge.reasoning is None
+    assert config.judge.reasoning == {"enabled": False}
 
     rows = load_split_file(
         str(CONFIG.parent / "train.jsonl"),
@@ -1150,7 +1150,7 @@ def test_train_smith_agent_main_resolves_experiment_once(tmp_path, monkeypatch):
     resolved = resolve_experiment(cfg_path, ["agents.orchestrator.max_turns=9"])
     assert resolved.agents.orchestrator.max_turns == 9
 
-    fake_cfg = OmegaConf.create({"ok": True})
+    fake_cfg = OmegaConf.create({"trainer": {"experiment_name": "arbas-pilot-4tasks"}})
     with (
         patch.object(
             train_smith_agent,
@@ -1164,6 +1164,7 @@ def test_train_smith_agent_main_resolves_experiment_once(tmp_path, monkeypatch):
     assert spy.call_count == 1
     assert isinstance(mock_build_config.call_args.kwargs["config_path"], DictConfig)
     mock_train.assert_called_once()
+    assert mock_train.call_args.kwargs["run_name"] == fake_cfg.trainer.experiment_name
     parsed = AgentSettings.model_validate_json(mock_train.call_args.kwargs["agent_config_json"])
     assert parsed.orchestrator.max_turns == 9
 

@@ -39,7 +39,7 @@ def run_ppo(
 
     Datasets must be passed as non-empty in-memory sequences.
     """
-    from verl.trainer.main_ppo import get_ppo_ray_runtime_env
+    from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
 
     assert train_dataset is not None and len(train_dataset) > 0, "train_dataset must be non-empty"
     assert val_dataset is not None and len(val_dataset) > 0, "val_dataset must be non-empty"
@@ -74,21 +74,21 @@ def run_ppo(
 
 @ray.remote(num_cpus=1)
 class _AglTaskRunner:
-    """TaskRunner that extends verl's TaskRunner with pre-loaded dataset support."""
+    """Build and run the Agent Lightning trainer with pre-loaded datasets."""
 
     def __init__(self):
-        from verl.trainer.main_ppo import TaskRunner
+        from verl.trainer.main_ppo_v0 import BaseTaskRunner
 
-        self._delegate = TaskRunner()
+        self._delegate = BaseTaskRunner()
 
     def run(self, config, train_dataset, val_dataset):
         from omegaconf import OmegaConf
-        from verl.trainer.main_ppo import (
+        from verl.trainer.ppo.utils import (
             create_rl_sampler,
             need_critic,
             need_reference_policy,
-            validate_config,
         )
+        from verl.utils.config import validate_config
         from verl.utils.dataset.rl_dataset import collate_fn
         from verl.utils.fs import copy_to_local
         from verl.utils.tokenizer import hf_processor, hf_tokenizer

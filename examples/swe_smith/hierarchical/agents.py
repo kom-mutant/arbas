@@ -111,11 +111,15 @@ class Orchestrator:
         tool_names = tuple(_WORKER_TOOLS) if single else ("assign_task",)
         tools = [_tool_schema(name, *_WORKER_TOOLS[name]) for name in tool_names] if single else ORCHESTRATOR_TOOLS
         max_turns = self.config.single_max_turns if single else self.config.orchestrator.max_turns
+        if single:
+            prompt = f"{SINGLE_AGENT_PROMPT}\nTotal turns available: {max_turns}. Report within that budget."
+        else:
+            prompt = f"{ORCHESTRATOR_PROMPT}\nDelegations available: {max_turns - 1}. Report on a separate turn."
         result = AgentRunResult(
             agent_name="single" if single else "orchestrator",
             model=self.config.orchestrator.model,
             messages=[
-                {"role": "system", "content": SINGLE_AGENT_PROMPT if single else ORCHESTRATOR_PROMPT},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": problem},
             ],
         )
@@ -215,17 +219,25 @@ class Orchestrator:
             "status": report.status,
             "step_diff_stat": report.step_diff_stat[:400] if report.step_diff_stat else report.step_diff_stat,
             "summary": report.summary[:650],
-            "turns_remaining": self.config.orchestrator.max_turns - result.steps_taken,
+            "delegations_remaining": self.config.orchestrator.max_turns - result.steps_taken - 1,
         }
-        last_command = next((item for item in reversed(report.observations) if item.tool == "bash"), None)
         if report.step_patch:
             output["diff_excerpt"] = truncate_excerpt(report.step_patch, "diff", 600)
-        if last_command is not None:
-            assert last_command.command is not None
-            output["last_command"] = {
-                "command": truncate_excerpt(last_command.command, "command", 320),
-                "exit_code": last_command.exit_code,
-            }
+        commands = [item for item in report.observations if item.tool == "bash"]
+        if commands:
+            last_command = commands[-1]
+            evidence = {"last_command": last_command}
+            if last_command.exit_code == 0:
+                failure = next((item for item in reversed(commands[:-1]) if item.exit_code != 0), None)
+                if failure is not None:
+                    evidence["earlier_failed_command"] = failure
+            for key, item in evidence.items():
+                assert item.command is not None
+                output[key] = {
+                    "command": truncate_excerpt(item.command, "command", 320),
+                    "exit_code": item.exit_code,
+                    "output": truncate_excerpt(item.output, "output", 400),
+                }
         _tool_reply(result, call, json.dumps(output, ensure_ascii=False))
 
 
@@ -261,17 +273,21 @@ class SubAgent:
         if prior_progress:
             payload["prior_progress"] = prior_progress
 
+        max_steps = self.config.subagent.max_steps
+        prompt = (
+            f"{SUBAGENT_PROMPT}\n{self.spec.system_prompt}\n"
+            f"Tool turns available: {max_steps - 1}. The final report has a separate turn."
+        )
         result = AssignmentResult(
             agent_name=self.spec.name,
             model=settings.model,
             assignment=assignment,
             profile=self.spec.profile,
             messages=[
-                {"role": "system", "content": SUBAGENT_PROMPT + "\n" + self.spec.system_prompt},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         )
-        max_steps = self.config.subagent.max_steps
         used_length_recovery = False
         for step in range(max_steps):
             reporting = step == max_steps - 1
@@ -350,9 +366,12 @@ def _execute_workspace_calls(
         len(calls) > _MAX_READ_BATCH or any(call.function.name not in _READ_TOOLS for call in calls)
     ):
         _tool_error(result, "multiple_calls")
-        message = f"Only read-only tools ({', '.join(_READ_TOOLS)}) may be batched, up to {_MAX_READ_BATCH} per turn."
+        message = (
+            f"Only read-only tools ({', '.join(_READ_TOOLS)}) may be batched, up to {_MAX_READ_BATCH} per turn. "
+            "For search, inspection and tests in one turn, combine the commands in one bash call by itself."
+        )
         for call in calls:
-            _tool_reply(result, call, message + " Call other tools one at a time.")
+            _tool_reply(result, call, message)
     else:
         # Share two observation budgets across the batch, including the turn footer.
         budget = min(len(calls), 2) * settings.obs_char_cap - len(footer)
@@ -423,19 +442,24 @@ _FINAL_REPORT = (
 )
 
 _WORKER_TOOLS = {
-    "find_files": (FindFilesArgs, "Find repository files matching a glob."),
-    "search_code": (SearchCodeArgs, "Search by regex in files up to 2 MiB. Returns file:line and a short excerpt."),
+    "find_files": (FindFilesArgs, "Find repository files matching a glob. Can share a turn with other read tools."),
+    "search_code": (
+        SearchCodeArgs,
+        "Search by regex in files up to 2 MiB. Returns file:line and an excerpt. "
+        "Can share a turn with other read tools.",
+    ),
     "read_file": (
         ReadFileArgs,
-        f"Read numbered lines from a repository file. Batch up to {_MAX_READ_BATCH} reads per turn.",
+        f"Read numbered lines. Batch up to {_MAX_READ_BATCH} calls to find_files, search_code or read_file per turn.",
     ),
     "edit_file": (
         EditFileArgs,
-        "Replace a unique block, or create a file when old_str is empty. Call one edit_file at a time.",
+        "Replace a unique block, or create a file when old_str is empty. Send edit_file as the only call in the turn.",
     ),
     "bash": (
         BashArgs,
-        "Run a Bash script in the repository. Combine related commands with && and preserve the check's exit status.",
+        "Send bash as the only call in the turn. One script can search, inspect and test. "
+        "Use && between dependent commands so a failed check stops the script.",
     ),
 }
 TOOL_RETRY = "Your tool call could not be read. Retry one tool call with its required arguments."
@@ -450,7 +474,11 @@ def _tool_schema(name: str, arguments: type[BaseModel], description: str) -> dic
 
 
 ORCHESTRATOR_TOOLS = [
-    _tool_schema("assign_task", AssignTaskArgs, "Assign one focused task and wait for the worker's report."),
+    _tool_schema(
+        "assign_task",
+        AssignTaskArgs,
+        "Assign one focused task and wait for the result. For a known cause, assign the patch and its check together.",
+    ),
 ]
 
 

@@ -253,7 +253,9 @@ def test_run_bash_executes_through_docker_exec_with_in_container_timeout(fake_ru
     env_flags = argv[4:name_at]
     assert env_flags[::2] == ["-e"] * (len(env_flags) // 2)
     assert "PAGER=cat" in env_flags
-    assert argv[name_at:] == ["agl-rollout-1-2", "timeout", "--kill-after=5", "3", "bash", "-lc", "echo hi"]
+    assert argv[name_at:] == [
+        "agl-rollout-1-2", "timeout", "--kill-after=5", "3", "bash", "-lc", "set -o pipefail\necho hi",
+    ]
     assert kwargs["input"] is None
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["timeout"] == 18  # host-side backstop: in-container timeout + 15s

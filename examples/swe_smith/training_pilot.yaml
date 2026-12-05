@@ -13,4 +13,4 @@ actor_rollout_ref:
     ppo_mini_batch_size: 1
 
 trainer:
-  save_freq: 1
+  save_freq: 2

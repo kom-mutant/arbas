@@ -22,7 +22,7 @@ from openai import APIError, OpenAI
 from pydantic import ValidationError
 
 from .agents import Orchestrator
-from .config import Config, load_config
+from .config import Config, RewardSettings, load_config
 from .oracle import ModelRouter
 from .prompts import JUDGE_PROMPT
 from .sandbox import ContainerSandbox, Evaluation, select_eval_nodes, truncate_excerpt
@@ -404,6 +404,11 @@ def training_reward(evaluation: Evaluation, result: AgentRunResult, config: Conf
     if not evaluation.resolved or config.mode != "train":
         return binary_reward
     cfg = config.reward
+    if isinstance(cfg, RewardSettings):
+        tokens = result.usage.total_tokens + subagent_tokens
+        return 1.0 - cfg.token_penalty * tokens / (tokens + cfg.token_ref)
+
+    # Preserve the reward of older runs when resumed from their saved configuration.
     max_turns = config.single_max_turns if config.agent_mode == "single" else config.orchestrator.max_turns
     turn_frac = min(max(0, result.steps_taken - cfg.len_pen_t0) / max(1, max_turns - cfg.len_pen_t0), 1.0)
     max_prompt = result.usage.max_prompt_tokens

@@ -72,6 +72,13 @@ def _batch_dict_len(batch: dict[str, Any] | None) -> int:
     return len(next(iter(batch.values())))
 
 
+def _log_step_metrics(logger: Tracking, data: dict[str, Any], step: int) -> None:
+    logger.log(data=data, step=step, backend=logger.logger.keys() - {"wandb"})
+    if wandb_logger := logger.logger.get("wandb"):
+        # Each call has the entire step. W&B buffers explicit steps unless committed.
+        wandb_logger.log(data=data, step=step, commit=True)
+
+
 def _grpo_group_metrics(batch: Any) -> dict[str, int]:
     """Count GRPO groups and how many have zero intra-group reward variance."""
     uids = batch.non_tensor_batch.get("uid")
@@ -767,7 +774,14 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             default_backend=self.config.trainer.logger,
             config=redact_secrets(OmegaConf.to_container(self.config, resolve=True)),
         )
+        exit_code = 1
+        try:
+            self._fit_loop(logger)
+            exit_code = 0
+        finally:
+            logger.finish(exit_code=exit_code)
 
+    def _fit_loop(self, logger: Tracking) -> None:
         self.global_steps = 0
         self.epoch = 0
         self._train_dataloader_iter = None
@@ -780,7 +794,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
-            logger.log(data=val_metrics, step=self.global_steps)
+            _log_step_metrics(logger, val_metrics, self.global_steps)
             if self.config.trainer.get("val_only", False):
                 return
 
@@ -837,7 +851,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
                 with marked_timer("save_checkpoint", timing_raw):
                     self._save_checkpoint()
 
-            logger.log(data=metrics, step=self.global_steps)
+            _log_step_metrics(logger, metrics, self.global_steps)
 
             if is_last_step or stop_requested:
                 if stop_requested and not is_last_step:

@@ -15,7 +15,7 @@ data:
 
 agents:
   agent_mode: hierarchical
-  single_max_turns: 16
+  single_max_turns: 20
   openrouter_prices:
     qwen/qwen3.7-flash: [0.03, 0.13]
     deepseek/deepseek-v4.1-flash: [0.051, 0.203]
@@ -23,7 +23,7 @@ agents:
     google/gemma-4-26b-a4b-it: [0.048, 0.173]
   orchestrator:
     model: auto
-    max_turns: 7
+    max_turns: 8
     max_tokens: 4096
     temperature: ${actor_rollout_ref.rollout.temperature}
     reasoning: null
@@ -32,7 +32,7 @@ agents:
     base_url: https://vm-863041.tail2a708c.ts.net/v1
     api_key_env: OPENROUTER_API_KEY
     model: qwen/qwen3.7-flash
-    max_steps: 6
+    max_steps: 8
     max_tokens: 4096
     temperature: 0.7
     reasoning: {effort: low}
@@ -47,6 +47,7 @@ agents:
     alpha_ucb: 0.3
     cost_weight: 0.2
     cost_ref: 0.003
+    token_ref: 25000
     warmup_assignments: 2
     checkpoint: null
     seed: 0
@@ -72,13 +73,8 @@ agents:
     image_cache_gib: 120
 
   reward:
-    len_pen_t0: 4
-    len_pen_lambda: 0.1
-    prompt_pen_soft_start: 16000
-    prompt_pen_hard_cap: 30000
-    prompt_pen_max: 0.1
-    subagent_token_ref: 80000
-    subagent_pen_max: 0.1
+    token_ref: 120000
+    token_penalty: 0.2
 
 
 actor_rollout_ref:

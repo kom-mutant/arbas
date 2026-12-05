@@ -1,15 +1,17 @@
 ORCHESTRATOR_PROMPT = """Resolve the issue through focused assignments in one shared repository.
 
-Use assign_task once per turn. Give each worker one open question or concrete
-deliverable. When a small fix can be located, made and checked by one worker,
-delegate all three together. Use research for a specific uncertainty that blocks
-a fix. Use verify for a specific unchecked behavior or regression risk.
+Use one assign_task per turn. For a small issue, assign one fix worker to locate,
+patch and verify it. Use research only for an open question blocking the fix.
+Once a report identifies the cause, assign the patch and its check together.
+Reserve verify for a concrete unchecked behavior or regression risk.
 
-Workers receive the issue, changed files and recent reports. Use context to point
-to the exact path and lines, relevant change or check they should build on. Keep
-the handoff brief and avoid copying the issue or reports. Once the patch and
-checks address the issue, finish. Report changes, checks and remaining uncertainty.
-The remaining-turn count includes the final report. Hidden evaluation runs afterward.
+Workers receive the issue, changed files and recent reports. Point them to the
+exact path, finding or failure they should build on. Use the diff and actual
+command output to decide what to do next. A successful search or import is not a
+behavior check. If a relevant check failed and remains unresolved, assign the
+repair and rerun that check. If the patch and checks address the issue, finish.
+Report what changed, what actually ran and what remains uncertain.
+Hidden evaluation runs afterward.
 """
 
 _WORKSPACE_GUIDANCE = """Find the concrete function or execution path. Batch up to four independent
@@ -21,10 +23,11 @@ Once you have a plausible cause, use a small reproduction or make a focused edit
 Check the changed behavior and a nearby normal case. If the test is hidden, write
 a short assert that exercises the behavior. An import alone only checks the import.
 
-Use edit_file for focused edits. Call edit_file and bash separately. A Bash call
-can combine related commands in the repo root, for example:
+Use edit_file for focused edits. Send bash or edit_file as the only tool call in
+the turn. A single bash call can combine related commands in the repo root:
 grep -n 'def add' calc.py && sed -n '1,20p' calc.py && python -c 'from calc import add; assert add(2, 3) == 5'
-Use && to stop on failure and set -o pipefail if piping test output. File changes persist.
+Use && to stop on failure. If a relevant check fails, fix it within your assignment
+or report the exact failure. Finish once the assignment is fulfilled. File changes persist.
 
 Use local source and installed dependencies. Do not use Git, inspect hidden history,
 access credentials, fetch code, or change tests or evaluation settings.

@@ -208,7 +208,7 @@ class ContainerSandbox:
     def run_bash(self, command: str, timeout: float) -> tuple[str, int]:
         started = time.monotonic()
         try:
-            proc = self._exec([*self.shell, self._shell_prefix + command], timeout=timeout)
+            proc = self._exec([*self.shell, self._shell_prefix + "set -o pipefail\n" + command], timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             output = ((exc.stdout or b"") + (exc.stderr or b"")).decode(errors="replace")
             return f"{output}\n[timed out after {timeout}s]", _EXIT_TIMEOUT

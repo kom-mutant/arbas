@@ -104,13 +104,6 @@ def config():
     agent_cfg = base_agent_settings_dict()
     agent_cfg["orchestrator"]["model"] = "trainable"
     agent_cfg["orchestrator"]["max_turns"] = 100
-    agent_cfg["reward"].update(
-        len_pen_t0=80,
-        len_pen_lambda=0.1,
-        prompt_pen_soft_start=50_000,
-        prompt_pen_hard_cap=64_000,
-        prompt_pen_max=0.1,
-    )
     agent_cfg["subagent"]["base_url"] = "https://workers.invalid/v1"
     agent_cfg["subagent"]["model"] = "worker"
     agent_cfg["sandbox"]["compress_traces"] = False
@@ -240,10 +233,9 @@ def test_sequential_assignments_share_files_but_not_histories(config, sandbox):
     assert "SECOND" not in json.dumps(worker.requests[4]["messages"])
     assert worker.requests[2]["extra_body"] == {"reasoning": {"effort": "low"}}
     assert "PRIVATE" in result.assignments[0].messages[-2]["content"]
-    assert "PRIVATE" not in json.dumps(root.requests[1]["messages"])
     handoff = json.loads(root.requests[1]["messages"][-1]["content"])
     assert handoff["summary"] == "Created module.py"
-    assert handoff["last_command"] == {"command": command, "exit_code": 0}
+    assert handoff["last_command"] == {"command": command, "exit_code": 0, "output": "PRIVATE"}
     assert "shared" in result.assignments[1].messages[-2]["content"]
     assert {t["function"]["name"] for t in root.requests[0]["tools"]} == {"assign_task"}
     assert root.requests[0]["parallel_tool_calls"] is False
@@ -579,8 +571,7 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
         assert any(
             message.get("reasoning_details") == reasoning_details for message in json.loads(request.content)["messages"]
         )
-    subagent_penalty = config.reward.subagent_pen_max * 240 / config.reward.subagent_token_ref
-    expected_reward = 1.0 - subagent_penalty if fixes_bug else 0.0
+    expected_reward = 1.0 - 0.2 * 480 / 120_480 if fixes_bug else 0.0
     assert saved["raw_reward"] == int(fixes_bug)
     assert saved["reward"] == pytest.approx(expected_reward)
     assert saved["reward_computed"] is True
@@ -621,14 +612,15 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
         expected_score = (score if judge_valid else None) if semantic else int(fixes_bug)
         assert decision["score"] == expected_score
         assert decision["cost"] == pytest.approx(0.001)
+        assert decision["tokens"] == 240
         if expected_score is None:
             assert decision["reward"] is None
             assert saved["assignments"][0]["judgment"]["error"]
         else:
             quality = expected_score if fixes_bug else 0.25 * expected_score
             weight = config.oracle.cost_weight
-            cost_penalty = weight * min(0.001 / config.oracle.cost_ref, 1.0)
-            assert decision["reward"] == pytest.approx((1 - weight) * quality - cost_penalty)
+            resource_penalty = (0.001 / 0.004 + 240 / 25_240) / 2
+            assert decision["reward"] == pytest.approx((1 - weight) * quality - weight * resource_penalty)
         assert decision["learned"] == learned
         assert not LinUCB.load(config.oracle.checkpoint).reservations
         assert checkpoint_updates(config.oracle.checkpoint) == int(learned)
@@ -765,10 +757,11 @@ def test_single_rollout_fetches_large_test_metadata_and_keeps_token_history(
     assert (second["role"], second["tool_call_id"]) == ("tool", "call-2")
     assert "def add" in first["content"]
     assert "return a - b" in second["content"]
-    assert "[Tool turns remaining: 15]" in second["content"]
+    assert "Total turns available: 20." in client.requests[0]["messages"][0]["content"]
+    assert "[Tool turns remaining: 19]" in second["content"]
     assert client.requests[2]["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4, 5, 6]
     saved = json.loads(rollout_result.read_text())
-    assert saved["reward"] == 1.0
+    assert saved["reward"] == pytest.approx(1.0 - 0.2 * 360 / 120_360)
     assert saved["assignment_count"] == 0
     assert saved["orchestrator"]["steps_taken"] == 3
     assert saved["assignments"] == []
@@ -819,7 +812,7 @@ def test_main_publishes_and_saves_even_when_judge_or_feedback_raises(
         run.main(sandbox=sandbox)
 
     assert [c.args[0] for c in send.call_args_list] == ["agent_output", "reward"]
-    expected_reward = 1.0 - config.reward.subagent_pen_max * 240 / config.reward.subagent_token_ref
+    expected_reward = 1.0 - 0.2 * 480 / 120_480
     assert send.call_args_list[1].args[1]["value"] == pytest.approx(expected_reward)
     assert send.call_args_list[1].args[1]["resolved"] is True
     saved = json.loads(rollout_result.read_text())
@@ -1017,23 +1010,41 @@ def test_training_reward_uses_yaml_penalty_settings(config):
     result = AgentRunResult(
         agent_name="orchestrator",
         model="model",
-        steps_taken=90,
-        usage=TokenUsage(max_prompt_tokens=57000),
+        steps_taken=4,
+        usage=TokenUsage(total_tokens=20_000, max_prompt_tokens=8_000),
     )
     solved = Evaluation(resolved=True, reason="", timed_out=False)
     unsolved = Evaluation(resolved=False, reason="", timed_out=False)
-    assert run.training_reward(solved, result, config) == pytest.approx(0.9)
-    assert run.training_reward(solved, result, config, subagent_tokens=40_000) == pytest.approx(0.85)
-    assert run.training_reward(solved, result, config, subagent_tokens=80_000) == pytest.approx(0.8)
+    assert run.training_reward(solved, result, config) == pytest.approx(1 - 0.2 * 20_000 / 140_000)
+    assert run.training_reward(solved, result, config, subagent_tokens=100_000) == pytest.approx(0.9)
+    assert run.training_reward(solved, result, config, subagent_tokens=220_000) == pytest.approx(1 - 0.2 * 2 / 3)
     assert run.training_reward(unsolved, result, config, subagent_tokens=80_000) == 0.0
     config.mode = "val"
     assert run.training_reward(solved, result, config) == 1.0
 
     bad_reward = base_agent_settings_dict()
-    bad_reward["reward"]["prompt_pen_soft_start"] = 20000
-    bad_reward["reward"]["prompt_pen_hard_cap"] = 20000
-    with pytest.raises(ValidationError, match="prompt_pen_hard_cap"):
+    bad_reward["reward"]["token_ref"] = 0
+    with pytest.raises(ValidationError, match="token_ref"):
         AgentSettings.model_validate(bad_reward)
+
+
+def test_legacy_reward_is_preserved_for_a_resumed_run(config):
+    settings = config.model_dump()
+    settings["reward"] = {
+        "len_pen_t0": 80,
+        "len_pen_lambda": 0.1,
+        "prompt_pen_soft_start": 50_000,
+        "prompt_pen_hard_cap": 64_000,
+        "prompt_pen_max": 0.1,
+        "subagent_token_ref": 80_000,
+        "subagent_pen_max": 0.1,
+    }
+    legacy_config = type(config).model_validate(settings)
+    result = AgentRunResult(
+        agent_name="orchestrator", model="model", steps_taken=90, usage=TokenUsage(max_prompt_tokens=57_000)
+    )
+    solved = Evaluation(resolved=True, reason="", timed_out=False)
+    assert run.training_reward(solved, result, legacy_config, subagent_tokens=40_000) == pytest.approx(0.85)
 
 
 def test_oracle_routes_each_assignment_then_learns_from_delayed_score(config, tmp_path, sandbox):
@@ -1204,7 +1215,7 @@ def test_oracle_shared_checkpoint_keeps_updates_from_other_episodes(config, tmp_
     assert learned.pulls.tolist() == [2, 2]
     x = routers[0].choices[0][0]
     np.testing.assert_allclose(learned.A.sum(axis=0), 2 * np.eye(learned.d) + 4 * np.outer(x, x))
-    np.testing.assert_allclose(learned.b.sum(axis=0), 4 * (0.8 - 0.2 * 0.0001 / config.oracle.cost_ref) * x)
+    np.testing.assert_allclose(learned.b.sum(axis=0), 4 * (0.8 - 0.1 * 0.0001 / 0.0031) * x)
 
 
 def test_oracle_rejects_checkpoint_from_another_model_pool(config, tmp_path):
@@ -1214,6 +1225,21 @@ def test_oracle_rejects_checkpoint_from_another_model_pool(config, tmp_path):
     config.oracle.models = ["test/small", "test/large"]
     with pytest.raises(ValueError, match="checkpoint pool"):
         ModelRouter(config)
+
+
+def test_oracle_keeps_old_weights_for_evaluation_but_does_not_mix_training_rewards(config, tmp_path):
+    config.oracle.models = ["test/small", "test/large"]
+    config.oracle.checkpoint = str(tmp_path / "router.pkl")
+    token_ref = config.oracle.token_ref
+    config.oracle.token_ref = None
+    ModelRouter(config).selector.save(config.oracle.checkpoint)
+
+    config.oracle.token_ref = token_ref
+    with pytest.raises(ValueError, match="different reward"):
+        ModelRouter(config)
+
+    config.oracle.learn = False
+    assert ModelRouter(config).selector.models == config.oracle.models
 
 
 def test_oracle_rejects_hashing_checkpoint(config, tmp_path):
@@ -1560,7 +1586,7 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     first_root_tool_reply = json.loads(root.requests[1]["messages"][-1]["content"])
     assert "calc.py" in first_root_tool_reply["step_diff_stat"]
     assert "return a * b" in first_root_tool_reply["diff_excerpt"]
-    assert first_root_tool_reply["last_command"] == {"command": grep, "exit_code": 0}
+    assert first_root_tool_reply["last_command"] == {"command": grep, "exit_code": 0, "output": "1:def add(a, b):\n"}
 
     final_patch = sandbox.capture_patch()
     assert "-    return a - b" in final_patch
@@ -1830,6 +1856,7 @@ def test_budget_reserves_report_without_extra_request(config, sandbox):
     assert result.status == "completed"
     assert result.summary == "Found evidence; no fix yet"
     assert result.steps_taken == 2
+    assert "Tool turns available: 1." in client.requests[0]["messages"][0]["content"]
     assert "tools" not in client.requests[-1]
     assert "evidence" in json.dumps(client.requests[-1]["messages"])
 
@@ -1844,16 +1871,25 @@ def test_orchestrator_reserves_report_and_keeps_token_prefix(config, sandbox):
     final.prompt_token_ids = [1, 2, 3, 4, 5]
     final.choices[0].token_ids = [6]
     root = Client([delegation, final])
-    worker = Client([reply("Fixed and checked")])
+    failed_check = "bash -c 'printf FAILED; exit 7' | tail -n 1"
+    worker = Client([
+        reply(tool="bash", arguments={"command": failed_check}),
+        reply(tool="bash", arguments={"command": "printf inspected"}),
+        reply("Inspection complete"),
+    ])
 
     result = Orchestrator(config, root, worker, sandbox).run("Issue")
     assert len(result.assignments) == 1
     assert result.orchestrator.status == "completed"
+    assert "Delegations available: 1." in root.requests[0]["messages"][0]["content"]
     request = root.requests[-1]
     assert "tools" not in request
     assert request["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4]
     observation, reminder = request["messages"]
-    assert json.loads(observation["content"])["turns_remaining"] == 1
+    handoff = json.loads(observation["content"])
+    assert handoff["delegations_remaining"] == 0
+    assert handoff["last_command"] == {"command": "printf inspected", "exit_code": 0, "output": "inspected"}
+    assert handoff["earlier_failed_command"] == {"command": failed_check, "exit_code": 7, "output": "FAILED"}
     assert "final report" in reminder["content"]
 
 

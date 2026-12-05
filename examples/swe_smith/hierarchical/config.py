@@ -53,6 +53,15 @@ class SandboxSettings(BaseModel):
 class RewardSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    token_ref: int = Field(gt=0)
+    token_penalty: float = Field(ge=0.0, lt=1.0)
+
+
+class LegacyRewardSettings(BaseModel):
+    """The reward stored by runs started before the cumulative token penalty."""
+
+    model_config = ConfigDict(extra="forbid")
+
     len_pen_t0: int = Field(ge=0)
     len_pen_lambda: float = Field(ge=0.0, le=1.0)
     prompt_pen_soft_start: int = Field(ge=0)
@@ -74,7 +83,8 @@ class OracleSettings(BaseModel):
     models: list[str]
     checkpoint: str | None = None
     cost_weight: float = Field(ge=0.0, le=1.0)
-    cost_ref: float = Field(gt=0)
+    cost_ref: float = Field(gt=0, allow_inf_nan=False)
+    token_ref: int | None = Field(default=None, gt=0)
     alpha_ucb: float = Field(default=0.3, ge=0.0, allow_inf_nan=False)
     learn: bool
     seed: int
@@ -98,7 +108,7 @@ class AgentSettings(BaseModel):
     orchestrator: OrchestratorSettings
     subagent: SubagentSettings
     sandbox: SandboxSettings
-    reward: RewardSettings
+    reward: RewardSettings | LegacyRewardSettings
     oracle: OracleSettings
     judge: JudgeSettings
 

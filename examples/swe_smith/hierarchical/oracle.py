@@ -40,8 +40,12 @@ class ModelRouter:
         self.alpha_ucb = oracle.alpha_ucb
         self.cost_weight = oracle.cost_weight
         self.cost_ref = oracle.cost_ref
+        self.token_ref = oracle.token_ref
         self.max_turns = config.orchestrator.max_turns
         self.score_source = "semantic_judge" if oracle.feedback == "semantic" else "final_swe_raw_reward"
+        self.reward_parameters = (
+            (self.score_source, self.cost_weight, self.cost_ref, self.token_ref) if self.token_ref is not None else None
+        )
         self.selector = self._load()
         self.episode_id = uuid4().hex
         self.rng = np.random.default_rng(np.random.SeedSequence([self.seed, int(self.episode_id, 16)]))
@@ -50,9 +54,11 @@ class ModelRouter:
 
     def _load(self) -> LinUCB:
         if not self.checkpoint.exists():
-            return LinUCB(
+            selector = LinUCB(
                 self.models, feature_names=_AssignmentFeatures._fields, alpha_ucb=self.alpha_ucb, seed=self.seed
             )
+            selector.reward_parameters = self.reward_parameters
+            return selector
         selector = LinUCB.load(self.checkpoint)
         if selector.models != self.models:
             raise ValueError("oracle.models differs from the checkpoint pool; use a new oracle.checkpoint")
@@ -61,6 +67,8 @@ class ModelRouter:
                 f"Oracle checkpoint {self.checkpoint} has an incompatible feature schema. "
                 "Use a compatible checkpoint or start a new run."
             )
+        if self.learn and getattr(selector, "reward_parameters", None) != self.reward_parameters:
+            raise ValueError("Oracle checkpoint uses a different reward. Start training with a fresh oracle state.")
         selector.alpha_ucb = self.alpha_ucb
         return selector
 
@@ -144,12 +152,18 @@ class ModelRouter:
     def feedback(self, scores: Sequence[float | None], results: Sequence[AssignmentResult], *, resolved: bool) -> None:
         for (_, decision), result, score in zip(self.choices, results, scores, strict=True):
             cost = result.usage.cost_usd
+            tokens = result.usage.total_tokens
             quality = None if score is None or result.infrastructure_error else score * (1.0 if resolved else 0.25)
-            reward = oracle_reward(quality, cost, self.cost_weight, self.cost_ref) if quality is not None else None
+            reward = (
+                oracle_reward(quality, cost, self.cost_weight, self.cost_ref, tokens=tokens, token_ref=self.token_ref)
+                if quality is not None
+                else None
+            )
             decision.update(
                 score=score,
                 cost=cost,
                 cost_estimated=result.usage.cost_estimated,
+                tokens=tokens,
                 resolved=resolved,
                 reward=reward,
                 status=result.status,
@@ -243,14 +257,20 @@ def _assignment_features(
     )
 
 
-def oracle_reward(score: float, cost: float, cost_weight: float, cost_ref: float) -> float:
-    """Compute scalar bandit reward: (1 - w) * score - w * min(cost / cost_ref, 1)."""
+def oracle_reward(
+    score: float, cost: float, cost_weight: float, cost_ref: float, *, tokens: int = 0, token_ref: int | None = None
+) -> float:
+    """Combine assignment quality with normalized API cost and token use."""
     if not 0.0 <= cost_weight <= 1.0:
         raise ValueError("cost_weight must be in [0, 1]")
     if cost_ref <= 0:
         raise ValueError("cost_ref must be positive")
-    cost_n = min(max(cost, 0.0) / cost_ref, 1.0)
-    return (1.0 - cost_weight) * score - cost_weight * cost_n
+    cost = max(cost, 0.0)
+    if token_ref is None:
+        resource_penalty = min(cost / cost_ref, 1.0)
+    else:
+        resource_penalty = 0.5 * (cost / (cost + cost_ref) + tokens / (tokens + token_ref))
+    return (1.0 - cost_weight) * score - cost_weight * resource_penalty
 
 
 def _check_features(features: np.ndarray, dim: int) -> np.ndarray:
@@ -290,6 +310,7 @@ class LinUCB:
         self.n_select = 0
         self.n_update = 0
         self.reservations: dict[str, tuple[str, float]] = {}
+        self.reward_parameters: tuple[str, float, float, int] | None = None
 
     def scores(self, features: np.ndarray, *, explore: bool = True) -> dict[str, float]:
         x = _check_features(features, self.d)

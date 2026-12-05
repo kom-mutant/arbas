@@ -1,4 +1,5 @@
 import json
+import shlex
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -25,6 +26,7 @@ from examples.swe_smith.hierarchical.types import (
     ModelSettings,
     TaskAssignment,
     TokenUsage,
+    WorkspaceObservation,
 )
 from examples.swe_smith.preflight import validate_openrouter
 from examples.swe_smith.train_smith_agent import build_agent_config, load_experiment_config
@@ -32,6 +34,7 @@ from tests.examples.conftest import LocalTestSandbox
 
 TRAINING_YAML = Path(__file__).resolve().parents[2] / "examples/swe_smith/training.yaml"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/"
+OPENROUTER_VPS_URL = "https://vm-863041.tail2a708c.ts.net/v1"
 OPENROUTER_PROVIDER = {
     "require_parameters": True,
     "sort": "price",
@@ -194,9 +197,11 @@ def checkpoint_updates(path):
 
 
 def test_sequential_assignments_share_files_but_not_histories(config, sandbox):
+    (Path(sandbox.root) / "worker_stdout.txt").write_text("PRIVATE")
+    command = "printf shared > module.py && cat worker_stdout.txt"
     worker = Client(
         [
-            reply(tool="bash", arguments={"command": "printf shared > module.py && printf PRIVATE"}),
+            reply(tool="bash", arguments={"command": command}),
             reply("Created module.py"),
             reply(tool="bash", arguments={"command": "cat module.py"}),
             reply("Verified shared"),
@@ -234,13 +239,16 @@ def test_sequential_assignments_share_files_but_not_histories(config, sandbox):
     assert "FIRST" not in json.dumps(worker.requests[4]["messages"])
     assert "SECOND" not in json.dumps(worker.requests[4]["messages"])
     assert worker.requests[2]["extra_body"] == {"reasoning": {"effort": "low"}}
+    assert "PRIVATE" in result.assignments[0].messages[-2]["content"]
     assert "PRIVATE" not in json.dumps(root.requests[1]["messages"])
-    assert "Created module.py" in root.requests[1]["messages"][-1]["content"]
+    handoff = json.loads(root.requests[1]["messages"][-1]["content"])
+    assert handoff["summary"] == "Created module.py"
+    assert handoff["last_command"] == {"command": command, "exit_code": 0}
     assert "shared" in result.assignments[1].messages[-2]["content"]
     assert {t["function"]["name"] for t in root.requests[0]["tools"]} == {"assign_task"}
     assert root.requests[0]["parallel_tool_calls"] is False
     assert "extra_body" not in root.requests[0]
-    assert "parallel_tool_calls" not in worker.requests[0]
+    assert worker.requests[0]["parallel_tool_calls"] is True
     assert {t["function"]["name"] for t in worker.requests[0]["tools"]} == {
         "find_files",
         "search_code",
@@ -531,7 +539,11 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
             assert evidence["assignment"] == task_prompt
             assert evidence["profile"] == "fix"
             assert "worker_instructions" not in evidence
-            assert "calc.py" in evidence["command_observations"]
+            (check,) = evidence["bash_results"]
+            assert check["turn"] == 1
+            assert check["command"] == command + (" && printf helper > helper.py" if fixes_bug else "")
+            assert check["exit_code"] == 0
+            assert check["output"] == "" if fixes_bug else "return a - b" in check["output"]
             assert "patch_before" not in evidence
             assert "patch_after" not in evidence
             if fixes_bug:
@@ -711,13 +723,21 @@ def test_single_rollout_fetches_large_test_metadata_and_keeps_token_history(
         json={"rollout": {"input": {"problem_statement": "Fix addition", "eval_meta": metadata}}},
     )
 
+    reads = reply(
+        calls=[
+            ("read_file", {"path": "calc.py", "start_line": 1, "end_line": 1}),
+            ("read_file", {"path": "calc.py", "start_line": 2, "end_line": 2}),
+        ]
+    )
+    reads.prompt_token_ids = [1, 2]
+    reads.choices[0].token_ids = [3, 4]
     edit = reply(tool="edit_file", arguments={"path": "calc.py", "old_str": "a - b", "new_str": "a + b"})
-    edit.prompt_token_ids = [1, 2]
-    edit.choices[0].token_ids = [3, 4]
+    edit.prompt_token_ids = [1, 2, 3, 4, 5]
+    edit.choices[0].token_ids = [6]
     final = reply("Fixed addition")
-    final.prompt_token_ids = [1, 2, 3, 4, 5]
-    final.choices[0].token_ids = [6]
-    client = Client([edit, final])
+    final.prompt_token_ids = [1, 2, 3, 4, 5, 6, 7]
+    final.choices[0].token_ids = [8]
+    client = Client([reads, edit, final])
 
     with (
         patch.object(run.httpx, "get", return_value=response) as fetch,
@@ -738,13 +758,19 @@ def test_single_rollout_fetches_large_test_metadata_and_keeps_token_history(
         "edit_file",
         "bash",
     }
-    assert "parallel_tool_calls" not in client.requests[0]
+    assert client.requests[0]["parallel_tool_calls"] is True
     assert client.requests[1]["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4]
-    assert [message["role"] for message in client.requests[1]["messages"]] == ["tool"]
-    assert "[Tool turns remaining: 15]" in client.requests[1]["messages"][0]["content"]
+    first, second = client.requests[1]["messages"]
+    assert (first["role"], first["tool_call_id"]) == ("tool", "call-1")
+    assert (second["role"], second["tool_call_id"]) == ("tool", "call-2")
+    assert "def add" in first["content"]
+    assert "return a - b" in second["content"]
+    assert "[Tool turns remaining: 15]" in second["content"]
+    assert client.requests[2]["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4, 5, 6]
     saved = json.loads(rollout_result.read_text())
     assert saved["reward"] == 1.0
     assert saved["assignment_count"] == 0
+    assert saved["orchestrator"]["steps_taken"] == 3
     assert saved["assignments"] == []
     assert "oracle" not in saved
     assert "+    return a + b" in saved["patch"]
@@ -878,7 +904,8 @@ def test_configured_subagent_key_env_and_agl_key_are_required():
     }
     with patch.dict("os.environ", shared_env, clear=True):
         shared_cfg = load_config()
-    assert run.judge_connection(shared_cfg) == ("https://openrouter.ai/api/v1", "router-subagent")
+    assert shared_cfg.subagent.base_url == OPENROUTER_VPS_URL
+    assert run.judge_connection(shared_cfg) == (OPENROUTER_VPS_URL, "router-subagent")
 
     separate_judge = base_agent_settings_dict()
     separate_judge["judge"]["base_url"] = "https://separate-judge.invalid/v1"
@@ -1231,6 +1258,7 @@ def assignment_result():
         messages=[{"role": "tool", "content": "Command: cat calc.py\ndef add(a,b): return a-b"}],
         step_patch="diff --git a/calc.py b/calc.py\n-    return a - b\n+    return a + b\n",
         step_diff_stat="calc.py | 2 +-",
+        observations=[WorkspaceObservation(tool="search_code", turn=1, exit_code=0, output="calc.py:2: return a - b")],
     )
 
 
@@ -1247,8 +1275,9 @@ def test_semantic_judge_gets_evidence_without_worker_model_or_identity(config, a
     assert evidence["assignment"] == "Find the arithmetic bug"
     assert evidence["profile"] == "research"
     assert "worker_instructions" not in evidence
-    assert "cat calc.py" in evidence["command_observations"]
-    assert evidence["step_patch"] == assignment_result.step_patch
+    assert evidence["source_evidence"] == ["calc.py:2: return a - b"]
+    assert evidence["bash_results"] == []
+    assert evidence["workspace_changed"] is True
     assert "patch_before" not in evidence
     assert "patch_after" not in evidence
     assert "worker_identity" not in request["messages"][1]["content"]
@@ -1259,14 +1288,17 @@ def test_semantic_judge_gets_evidence_without_worker_model_or_identity(config, a
     client_missing = Client([reply('{"score":0.5,"reason":"Patch capture unavailable"}')])
     run.evaluate_assignment(client_missing, "Fix addition", assignment_result, config)
     missing_evidence = json.loads(client_missing.requests[0]["messages"][1]["content"])
-    assert missing_evidence["step_patch"] is None
+    assert missing_evidence["workspace_changed"] is None
 
 
-def test_openrouter_subagent_and_judge_use_routing_without_configured_prices(config, assignment_result, sandbox):
+@pytest.mark.parametrize("base_url", [OPENROUTER_URL, OPENROUTER_VPS_URL])
+def test_openrouter_subagent_and_judge_use_routing_without_configured_prices(
+    config, assignment_result, sandbox, base_url
+):
     config.openrouter_prices.clear()
-    config.subagent.base_url = OPENROUTER_URL
+    config.subagent.base_url = base_url
     config.subagent.reasoning = {"effort": "low"}
-    worker_client = Client([reply(tool="bash", arguments={"command": "true"}), reply("Done")], OPENROUTER_URL)
+    worker_client = Client([reply(tool="bash", arguments={"command": "true"}), reply("Done")], base_url)
     worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), worker_client, config, sandbox)
     assignment = TaskAssignment(agent_name="fix_1", prompt="Fix")
     assert worker.execute("Issue", assignment, config.subagent).status == "completed"
@@ -1276,7 +1308,7 @@ def test_openrouter_subagent_and_judge_use_routing_without_configured_prices(con
         assert request["extra_body"] == {"provider": OPENROUTER_PROVIDER, "reasoning": {"effort": "low"}}
 
     config.judge.reasoning = {"enabled": False}
-    judge_client = Client([reply('{"score":1,"reason":"Checked"}')], OPENROUTER_URL)
+    judge_client = Client([reply('{"score":1,"reason":"Checked"}')], base_url)
     assert run.evaluate_assignment(judge_client, "Issue", assignment_result, config).score == 1.0
     assert judge_client.requests[0]["response_format"] == {"type": "json_object"}
     assert judge_client.requests[0]["extra_body"] == {
@@ -1285,11 +1317,14 @@ def test_openrouter_subagent_and_judge_use_routing_without_configured_prices(con
     }
 
 
-def test_openrouter_preflight_sends_runtime_parameters(monkeypatch):
-    settings = AgentSettings.model_validate(base_agent_settings_dict())
+@pytest.mark.parametrize("config_name", ["training.yaml", "training_pilot.yaml"])
+def test_openrouter_preflight_sends_runtime_parameters(monkeypatch, config_name):
+    settings = AgentSettings.model_validate_json(build_agent_config(TRAINING_YAML.with_name(config_name)))
     requests = []
 
     def respond(request):
+        assert str(request.url) == f"{OPENROUTER_VPS_URL}/chat/completions"
+        assert request.headers["Authorization"] == "Bearer vps-key"
         body = json.loads(request.content)
         requests.append(body)
         response = reply('{"score":1,"reason":"Checked"}') if "response_format" in body else reply(tool="check")
@@ -1299,7 +1334,9 @@ def test_openrouter_preflight_sends_runtime_parameters(monkeypatch):
         return OpenAI(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(respond)))
 
     monkeypatch.setattr("openai.OpenAI", make_client)
-    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    monkeypatch.delenv("SUBAGENT_API_KEY", raising=False)
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "vps-key")
     validate_openrouter(settings)
 
     subagents, judge = requests[:-1], requests[-1]
@@ -1335,33 +1372,98 @@ def test_invalid_judge_result_is_missing_feedback_not_zero(config, assignment_re
     assert judgment.error
 
 
-def test_judge_truncates_overlong_observations_and_patch_without_mutating_episode(config, assignment_result):
-    obs_first = "BEGIN " + "x" * 3000
-    obs_middle = [f"OBS_{i} " + "y" * 2000 for i in range(6)]
-    obs_last = "z" * 3000 + " END"
-    saved_messages = [{"role": "tool", "content": item} for item in (obs_first, *obs_middle, obs_last)]
+def test_judge_truncates_diff_and_uses_executed_checks_without_mutating_episode(config, assignment_result, sandbox):
+    command = "bash -c 'printf START; exit 7' && printf NEVER"
+    worker_client = Client([reply(tool="bash", arguments={"command": command}), reply("I claim the test passed")])
+    worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), worker_client, config, sandbox)
+    result = worker.execute("Fix addition", assignment_result.assignment, config.subagent)
+    saved_messages = json.loads(json.dumps(result.messages))
     saved_patch = "DIFF_START\n" + "+added_line\n" * 1000 + "DIFF_END"
-    assignment_result.messages = [dict(m) for m in saved_messages]
-    assignment_result.step_patch = saved_patch
-    assignment_result.summary = "Report " + "x" * 2000 + " end"
-
+    result.step_patch = saved_patch
     client = Client([reply('{"score":0.3,"reason":"Evidence received"}')])
-    run.evaluate_assignment(client, "Fix addition", assignment_result, config)
+    run.evaluate_assignment(client, "Fix addition", result, config)
     evidence = json.loads(client.requests[0]["messages"][1]["content"])
 
-    assert evidence["command_observations"].startswith("BEGIN ")
-    assert evidence["command_observations"].endswith(" END")
-    assert evidence["command_observations"].count("truncated:") == 1
-    assert "[command_observations truncated:" in evidence["command_observations"]
-    assert len(evidence["command_observations"]) <= 3000
+    assert evidence["report"] == "I claim the test passed"
+    assert evidence["bash_results"] == [{"turn": 1, "command": command, "exit_code": 7, "output": "START"}]
+    assert "command_observations" not in evidence
     assert evidence["step_patch"].startswith("DIFF_START\n")
     assert evidence["step_patch"].endswith("DIFF_END")
     assert "[step_patch truncated:" in evidence["step_patch"]
     assert len(evidence["step_patch"]) <= 3000
-    assert len(evidence["report"]) <= 1200
-    assert evidence["report"].startswith("Report ") and evidence["report"].endswith(" end")
-    assert assignment_result.messages == saved_messages
-    assert assignment_result.step_patch == saved_patch
+    result.profile = "verify"
+    verify_client = Client([reply('{"score":0.3,"reason":"Evidence received"}')])
+    run.evaluate_assignment(verify_client, "Fix addition", result, config)
+    verify = json.loads(verify_client.requests[0]["messages"][1]["content"])
+    assert verify["bash_results"] == evidence["bash_results"]
+    assert "step_patch" not in verify
+    assert verify["workspace_changed"] is True
+    assert result.messages == saved_messages
+    assert result.step_patch == saved_patch
+
+
+def test_research_judge_sees_source_and_failed_reproduction(task, config, sandbox):
+    sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
+    command = f"{shlex.quote(sandbox.python)} -c 'from calc import add; assert add(2, 3) == 5'"
+    worker_client = Client(
+        [
+            reply(tool="read_file", arguments={"path": "calc.py"}),
+            reply(tool="bash", arguments={"command": command}),
+            reply("calc.py:2 subtracts."),
+        ]
+    )
+    worker = SubAgent(
+        AgentSpec(name="research_1", profile="research", system_prompt="Research"), worker_client, config, sandbox
+    )
+    result = worker.execute(
+        "Fix addition", TaskAssignment(agent_name="research_1", prompt="Locate and reproduce"), config.subagent
+    )
+    judge = Client([reply('{"score":1,"reason":"Bug reproduced"}')])
+    run.evaluate_assignment(judge, "Fix addition", result, config)
+    evidence = json.loads(judge.requests[0]["messages"][1]["content"])
+    (source,) = evidence["source_evidence"]
+    assert "calc.py: lines 1-2" in source and "2 |     return a - b" in source
+    (reproduction,) = evidence["bash_results"]
+    assert reproduction["command"] == command and reproduction["exit_code"] == 1
+    assert "AssertionError" in reproduction["output"]
+
+
+def test_worker_observations_are_compact_and_share_judge_budget(config, sandbox):
+    (Path(sandbox.root) / "calc.py").write_text(("value = " + "1" * 100 + "\n") * 32)
+    commands = [f"printf '%s' 'START_{i}" + "x" * 8000 + f"END_{i}'" for i in range(4)]
+    worker_client = Client(
+        [
+            reply(
+                calls=[
+                    ("read_file", {"path": "calc.py", "start_line": 1, "end_line": 10}),
+                    ("read_file", {"path": "calc.py", "start_line": 11, "end_line": 20}),
+                ]
+            ),
+            *(reply(tool="bash", arguments={"command": command}) for command in commands),
+            reply("Done"),
+        ]
+    )
+    worker = SubAgent(
+        AgentSpec(name="research_1", profile="research", system_prompt="Research"), worker_client, config, sandbox
+    )
+    result = worker.execute("Issue", TaskAssignment(agent_name="research_1", prompt="Investigate"), config.subagent)
+    observations = [item for item in result.observations if item.tool == "bash"]
+    assert len(observations) == len(commands)
+    for i, item in enumerate(observations):
+        assert item.command == commands[i] and item.exit_code == 0
+        assert len(item.output) <= config.sandbox.obs_char_cap
+        assert item.output.startswith(f"START_{i}") and item.output.endswith(f"END_{i}")
+
+    judge = Client([reply('{"score":0.5,"reason":"Evidence received"}')])
+    run.evaluate_assignment(judge, "Issue", result, config)
+    evidence = json.loads(judge.requests[0]["messages"][1]["content"])
+    assert len(evidence["source_evidence"]) == 2
+    assert len(evidence["bash_results"]) == len(commands)
+    total_chars = sum(len(source) for source in evidence["source_evidence"])
+    for i, check in enumerate(evidence["bash_results"]):
+        total_chars += len(check["command"]) + len(check["output"])
+        assert check["exit_code"] == 0 and check["output"].endswith(f"END_{i}")
+    assert total_chars <= 3000
 
 
 def test_oracle_skips_failed_judgments_but_updates_for_valid_zero(config, tmp_path):
@@ -1395,6 +1497,7 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     config.oracle.models = ["test/small"]
     config.oracle.checkpoint = str(tmp_path / "router.pkl")
     sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
+    grep = "grep -n '^def add' calc.py"
     root = Client(
         [
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "First change"}),
@@ -1410,6 +1513,7 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
                 tool="edit_file",
                 arguments={"path": "calc.py", "old_str": "return a - b", "new_str": "return a * b"},
             ),
+            reply(tool="bash", arguments={"command": grep}),
             reply("First change"),
             reply(
                 tool="edit_file",
@@ -1441,23 +1545,22 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     assert results[3].step_diff_stat == ""
 
     first_worker_payload = json.loads(worker.requests[0]["messages"][1]["content"])
-    second_worker_payload = json.loads(worker.requests[2]["messages"][1]["content"])
+    second_worker_payload = json.loads(worker.requests[3]["messages"][1]["content"])
     assert first_worker_payload["workspace_files"] == []
     assert "prior_progress" not in first_worker_payload
     assert second_worker_payload["workspace_files"] == ["M\tcalc.py"]
     assert second_worker_payload["prior_progress"] == [
         {
-            "agent_name": "fix_1",
             "profile": "fix",
             "status": "completed",
-            "step_diff_stat": results[0].step_diff_stat,
             "summary": "First change",
         }
     ]
 
     first_root_tool_reply = json.loads(root.requests[1]["messages"][-1]["content"])
     assert "calc.py" in first_root_tool_reply["step_diff_stat"]
-    assert first_root_tool_reply["workspace_files"] == ["M\tcalc.py"]
+    assert "return a * b" in first_root_tool_reply["diff_excerpt"]
+    assert first_root_tool_reply["last_command"] == {"command": grep, "exit_code": 0}
 
     final_patch = sandbox.capture_patch()
     assert "-    return a - b" in final_patch
@@ -1515,6 +1618,8 @@ def test_subagent_batches_up_to_four_reads_and_rejects_mixed_or_oversized_batche
     assert [m["tool_call_id"] for m in tool_msgs[:4]] == ["call-1", "call-2", "call-3", "call-4"]
     assert tool_msgs[0]["content"] == "f1.py"
     assert all(f"VAL_{idx}" in tool_msgs[idx - 1]["content"] for idx in range(2, 5))
+    assert tool_msgs[:4] == client.requests[1]["messages"][-4:]
+    assert sum(len(msg["content"]) for msg in tool_msgs[:4]) <= 2 * config.sandbox.obs_char_cap
     assert sum("Tool turns remaining" in msg["content"] for msg in tool_msgs[:4]) == 1
     assert all("Only read-only tools" in m["content"] for m in tool_msgs[4:13])
 
@@ -1666,7 +1771,7 @@ def test_training_config_settings(tmp_path):
         config_overrides=[
             "actor_rollout_ref.actor.strategy=fsdp2",
             "ray_kwargs.ray_init.runtime_env.env_vars.MAX_JOBS=8",
-        ]
+        ],
     )
     assert overridden.trainer.experiment_name == "arbas-pilot-4tasks"
     assert overridden.actor_rollout_ref.actor.strategy == "fsdp2"

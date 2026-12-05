@@ -55,9 +55,10 @@ SHA-256 и локальным патчем для FP8 Qwen3.5, изоляции 
 `requirements.in` и пересоберите lockfile через `setup_training.sh --lock`.
 Команда пересборки lockfile Verified записана в его заголовке.
 
-Храните `OPENROUTER_API_KEY` для режима `hierarchical` и `WANDB_API_KEY`
-в `~/.config/arbas/machine.env` с правами 600. Судья использует тот же ключ
-OpenRouter. Для `single` нужен только ключ W&B. При уже выполненном
+В режиме `hierarchical` субагенты и судья обращаются к OpenRouter через VPS.
+Храните ключ доступа к VPS в переменной `OPENROUTER_API_KEY` в
+`~/.config/arbas/machine.env` с правами 600. Туда же можно добавить
+`WANDB_API_KEY`. Для `single` нужен только ключ W&B. При уже выполненном
 `wandb login` можно использовать сохранённую авторизацию.
 `WANDB_MODE=offline` включает запись метрик без отправки в W&B.
 Имя запуска в W&B совпадает с именем каталога эксперимента. При возобновлении

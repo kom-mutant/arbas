@@ -510,6 +510,8 @@ def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
     late_out, late_rc = box.read_file("many.py", start_line=200)
     assert late_rc == 0
     assert late_out.startswith("[many.py: lines 200-220 of 220]\n")
+    default_out, rc = box.read_file("many.py")
+    assert rc == 0 and "start_line=121, end_line=220" in default_out
 
     (workdir / "wide.py").write_text("".join(f"row_{i:02d} = {'x' * 70}\n" for i in range(1, 41)))
     cap_out, cap_rc = box.read_file("wide.py", 1, 40, max_chars=500)
@@ -521,10 +523,10 @@ def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
     )
 
 
-def test_search_tools_filter_files_match_literal_text_and_stay_in_workspace(bare):
+def test_search_tools_filter_files_match_regex_and_stay_in_workspace(bare):
     root = workdir_of(bare)
     (root / "pkg").mkdir()
-    (root / "pkg" / "main.py").write_text("items0\n" + " " * 300 + "items[0]\n")
+    (root / "pkg" / "main.py").write_text("items0\n" + " " * 300 + "items[0]\nclass BadErrorHandler:\nallow = True\n")
     (root / "pkg" / "extra.txt").write_text("items[0]\n")
     (root / "pkg" / "binary.py").write_bytes(b"items[0]\x00")
     for folder in (".git", "__pycache__"):
@@ -535,13 +537,19 @@ def test_search_tools_filter_files_match_literal_text_and_stay_in_workspace(bare
     (root / "link.py").symlink_to(outside)
 
     assert bare.find_files("pkg/*.py") == ("pkg/binary.py\npkg/main.py", 0)
-    matches, rc = bare.search_code("items[0]", file_glob="*.py")
+    matches, rc = bare.search_code(r"items\[0\]", file_glob="*.py")
     assert rc == 0
     assert matches.startswith("pkg/main.py:2: ")
     assert matches.endswith("items[0]")
+    assert bare.search_code("class.*ErrorHandler|allow", path="pkg/main.py") == (
+        "pkg/main.py:3: class BadErrorHandler:\npkg/main.py:4: allow = True",
+        0,
+    )
+    error, rc = bare.search_code("[")
+    assert rc != 0 and "Invalid search regular expression" in error
     for scope in ("../outside.py", "link.py", ".git", "__pycache__"):
         assert bare.find_files("*", scope)[1] == 1
-        assert bare.search_code("items[0]", scope)[1] == 1
+        assert bare.search_code(r"items\[0\]", scope)[1] == 1
 
 
 def test_search_tools_bound_results(bare):

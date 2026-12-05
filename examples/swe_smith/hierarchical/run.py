@@ -25,7 +25,7 @@ from .agents import Orchestrator
 from .config import Config, load_config
 from .oracle import ModelRouter
 from .prompts import JUDGE_PROMPT
-from .sandbox import ContainerSandbox, Evaluation, select_eval_nodes
+from .sandbox import ContainerSandbox, Evaluation, select_eval_nodes, truncate_excerpt
 from .types import AgentRunResult, AssignmentResult, Judgment, SemanticScore, SwarmResult
 
 log = logging.getLogger(__name__)
@@ -287,14 +287,33 @@ def judge_connection(config: Config) -> tuple[str, str]:
     return config.subagent.base_url, config.judge_api_key or config.subagent_api_key
 
 
-def _truncate_for_judge(text: str | None, label: str, limit: int = _JUDGE_EVIDENCE_CHAR_CAP) -> str | None:
-    if text is None or len(text) <= limit:
-        return text
-    marker = f"\n... [{label} truncated: original length {len(text)} chars] ...\n"
-    budget = limit - len(marker)
-    head = budget // 2
-    tail = budget - head
-    return text[:head] + marker + text[-tail:]
+def _judge_observations(result: AssignmentResult) -> dict[str, Any]:
+    commands = [item for item in result.observations if item.tool == "bash"]
+    reads = []
+    if result.profile == "research":
+        reads = [
+            item.output
+            for item in result.observations
+            if item.tool in {"read_file", "search_code"} and item.exit_code == 0 and item.output != "No matches."
+        ][-2:]
+
+    share = _JUDGE_EVIDENCE_CHAR_CAP // max(1, len(reads) + len(commands))
+    bash_results = []
+    for item in commands:
+        assert item.command is not None
+        command = truncate_excerpt(item.command, "command", min(320, share // 2))
+        bash_results.append(
+            {
+                "turn": item.turn,
+                "command": command,
+                "exit_code": item.exit_code,
+                "output": truncate_excerpt(item.output, "output", min(400, share - len(command))),
+            }
+        )
+    evidence = {"bash_results": bash_results}
+    if result.profile == "research":
+        evidence["source_evidence"] = [truncate_excerpt(text, "source", min(450, share)) for text in reads]
+    return evidence
 
 
 def evaluate_assignment(client: OpenAI, problem: str, result: AssignmentResult, config: Config) -> Judgment:
@@ -303,18 +322,25 @@ def evaluate_assignment(client: OpenAI, problem: str, result: AssignmentResult, 
     if result.assignment is None:
         judgment.error = "Missing task assignment metadata"
         return judgment
-    observations = "\n\n".join(m["content"] for m in result.messages if m["role"] == "tool")
     evidence = {
-        "original_issue": problem,
+        "original_issue": truncate_excerpt(problem, "issue", 1600),
         "profile": result.profile,
         "assignment": result.assignment.prompt,
-        "context": result.assignment.context,
-        "report": _truncate_for_judge(result.summary, "report", 1200),
-        "command_observations": _truncate_for_judge(observations, "command_observations"),
-        "step_patch": _truncate_for_judge(result.step_patch, "step_patch"),
+        "report": truncate_excerpt(result.summary, "report", 700),
         "status": result.status,
         "error": result.error,
     }
+    if result.assignment.context and result.assignment.context not in result.assignment.prompt:
+        evidence["context"] = truncate_excerpt(result.assignment.context, "context", 500)
+    if result.profile == "fix":
+        evidence["step_patch"] = (
+            truncate_excerpt(result.step_patch, "step_patch", _JUDGE_EVIDENCE_CHAR_CAP)
+            if result.step_patch is not None
+            else None
+        )
+    else:
+        evidence["workspace_changed"] = None if result.step_patch is None else bool(result.step_patch)
+    evidence.update(_judge_observations(result))
     t0 = time.perf_counter()
     try:
         response = client.chat.completions.create(

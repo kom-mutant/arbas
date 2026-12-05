@@ -1,7 +1,8 @@
-"""Find paths and literal text matches inside the sandbox worktree."""
+"""Find paths and regex matches inside the sandbox worktree."""
 
 import json
 import os
+import re
 import sys
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -25,17 +26,17 @@ def matching_files(root, scope, pattern):
                 yield file, relative.as_posix()
 
 
-def search_matches(files, query):
+def search_matches(files, expression):
     for file, relative in files:
         with file.open("rb") as stream:
             raw = stream.read(_MAX_FILE_BYTES + 1)
         if len(raw) > _MAX_FILE_BYTES or b"\x00" in raw:
             continue
         for number, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
-            offset = line.find(query)
-            if offset < 0:
+            match = expression.search(line)
+            if match is None:
                 continue
-            start = max(0, offset - 60)
+            start = max(0, match.start() - 60)
             end = start + 240
             snippet = ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
             yield f"{relative}:{number}: {snippet}"
@@ -70,9 +71,11 @@ def main():
         raise SystemExit(f"Search path is not a file or directory: {path}")
     files = matching_files(root, scope, request["pattern"])
     query = request["query"]
-    matches = search_matches(files, query) if query is not None else (name for _, name in files)
     try:
+        matches = search_matches(files, re.compile(query)) if query is not None else (name for _, name in files)
         print(format_matches(matches, 30 if query is not None else 50, request["max_chars"]))
+    except re.error as exc:
+        raise SystemExit(f"Invalid search regular expression: {exc}") from None
     except OSError as exc:
         raise SystemExit(f"Search failed: {exc}") from None
 

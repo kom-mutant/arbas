@@ -1243,6 +1243,26 @@ def test_qwen35_chat_template_is_prefix_preserving():
     assert no_think_p0.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert no_think_p1.startswith(no_think_p0)
 
+    reads = [
+        {"role": "tool", "content": "first numbered excerpt"},
+        {"role": "tool", "content": "second numbered excerpt"},
+    ]
+    assistant = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"function": {"name": "read_file", "arguments": {"path": file}}} for file in ("first.py", "second.py")
+        ],
+    }
+    previous = tmpl.render(messages=[*msgs[:2], assistant], tools=tools, add_generation_prompt=False)
+    full = tmpl.render(messages=[*msgs[:2], assistant, *reads], tools=tools, add_generation_prompt=True)
+    suffix = tmpl.render(messages=reads, tools=tools, add_generation_prompt=True, agl_continue_turn=True)
+    assert previous.count("<function=read_file>") == 2
+    assert previous.endswith("<|im_end|>\n")
+    assert suffix.count("<tool_response>") == 2
+    assert suffix.count("<|im_start|>user") == 1
+    assert full == previous + suffix.removeprefix("<|im_end|>\n")
+
 
 def test_qwen35_chat_template_parameter_newline_handling():
     tmpl = _qwen35_template()

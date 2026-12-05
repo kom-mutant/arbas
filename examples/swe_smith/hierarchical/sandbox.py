@@ -295,7 +295,6 @@ class ContainerSandbox:
             if not exists:
                 raise ValueError(f"file not found: {relative}")
             contents = self._run(["cat", "--", target], timeout=30).decode(errors="replace")
-            end_line = start_line + 119 if end_line is None else end_line
             return _numbered_window(contents, relative, start_line, end_line, max_chars), 0
         except subprocess.TimeoutExpired:
             return "Error: reading file timed out", _EXIT_TIMEOUT
@@ -478,6 +477,18 @@ def remove_run_containers(run_dir: Path) -> None:
             raise subprocess.CalledProcessError(removed.returncode, removed.args, removed.stdout, removed.stderr)
 
 
+def truncate_excerpt(text: str, label: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    marker = f"\n... [{label} truncated: original length {len(text)} chars] ...\n"
+    budget = limit - len(marker)
+    if budget <= 0:
+        return text[:limit]
+    head = budget // 2
+    tail = budget - head
+    return text[:head] + marker + text[-tail:]
+
+
 def render_observation(returncode: int, output: str, obs_cap: int) -> str:
     """Format a command result, eliding overlong outputs to a head+tail window."""
     if len(output) <= obs_cap:
@@ -556,15 +567,16 @@ def _format_cpus(cpus: float) -> str:
     return str(int(cpus)) if cpus.is_integer() else str(cpus)
 
 
-def _numbered_window(contents: str, path: str, start: int, end: int, max_chars: int) -> str:
+def _numbered_window(contents: str, path: str, start: int, end: int | None, max_chars: int) -> str:
     lines = contents.splitlines()
     total = len(lines)
     if not lines:
         return f"[{path}: empty file (0 lines)]"[:max_chars]
     if start > total:
         raise ValueError(f"start_line={start} exceeds file length ({total} lines) in {path}")
-    target_end = min(end, total)
-    window_end = min(target_end, start + 149)
+    target_end = min(end, total) if end is not None else total
+    line_limit = 150 if end is not None else 120
+    window_end = min(target_end, start + line_limit - 1)
 
     numbered = []
     for line in range(start, window_end + 1):
@@ -577,7 +589,7 @@ def _numbered_window(contents: str, path: str, start: int, end: int, max_chars: 
         last = start + len(numbered) - 1
         parts = [f"[{path}: lines {start}-{last} of {total}]", *numbered]
         if last < target_end:
-            reason = f"output limit {max_chars} chars" if last < window_end else "max 150 lines per read"
+            reason = f"output limit {max_chars} chars" if last < window_end else f"max {line_limit} lines per read"
             parts.append(
                 f"[Stopped at line {last} of {total} ({reason}); "
                 f"call read_file with start_line={last + 1}, end_line={min(target_end, last + 120)} to continue]"
@@ -586,7 +598,7 @@ def _numbered_window(contents: str, path: str, start: int, end: int, max_chars: 
         if len(output) <= max_chars:
             return output
         numbered.pop()
-    return f"[{path}: no complete line fits the output limit; narrow the requested range]"[:max_chars]
+    return f"[Stopped before line {start}. Continue at line {start} with Bash to read this long line.]"[:max_chars]
 
 
 def _replace_unique(content: str, path: str, old_str: str, new_str: str) -> tuple[str, int]:

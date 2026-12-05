@@ -376,19 +376,25 @@ def test_proxy_chat_continuation_preserves_tokens_and_logprobs(client, auth_head
     generated = {"request_id": "chatcmpl-1", "choices": [choice]}
     tool_calls = [{"id": "call-1", "type": "function", "function": {"name": "assign_task", "arguments": "{}"}}]
     path_calls = []
+    observations = [
+        {"role": "tool", "tool_call_id": "read-1", "content": "First excerpt"},
+        {"role": "tool", "tool_call_id": "read-2", "content": "Second excerpt"},
+    ]
 
     async def fake_upstream(*, client, url, body):
         path_calls.append(url)
         if url.endswith("/render"):
-            assert body["messages"] == [{"role": "tool", "tool_call_id": "prior-call", "content": "Result"}]
+            assert body["messages"] == observations
             assert body["chat_template_kwargs"] == {"agl_continue_turn": True}
             assert body["logprobs"] is True
+            assert body["parallel_tool_calls"] is True
             assert "prompt_prefix_token_ids" not in body
             return httpx.Response(200, json=rendered)
         if url == "http://model.test/inference/v1/generate":
             assert body == {**rendered, "token_ids": prompt}
             return httpx.Response(200, json=generated)
         assert url.endswith("/derender")
+        assert body["chat_request"]["messages"] == observations
         assert body["generate_response"] == generated
         assert body["prompt_tokens"] == len(prompt)
         return httpx.Response(
@@ -406,7 +412,8 @@ def test_proxy_chat_continuation_preserves_tokens_and_logprobs(client, auth_head
     response = client.post(
         f"/proxy/rollout/{rollout_id}/attempt/0/mode/train/openai/v1/chat/completions",
         json={
-            "messages": [{"role": "tool", "tool_call_id": "prior-call", "content": "Result"}],
+            "messages": observations,
+            "parallel_tool_calls": True,
             "prompt_prefix_token_ids": prefix,
         },
         headers=auth_headers,

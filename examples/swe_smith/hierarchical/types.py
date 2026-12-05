@@ -7,7 +7,7 @@ Profile = Literal["research", "fix", "verify"]
 
 
 def is_openrouter(base_url: str) -> bool:
-    return urlsplit(base_url).hostname == "openrouter.ai"
+    return urlsplit(base_url).hostname in {"openrouter.ai", "vm-863041.tail2a708c.ts.net"}
 
 
 class ModelSettings(BaseModel):
@@ -93,12 +93,21 @@ class AgentRunResult(BaseModel):
     messages: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class WorkspaceObservation(BaseModel):
+    tool: str
+    turn: int
+    exit_code: int
+    output: str
+    command: str | None = None
+
+
 class AssignmentResult(AgentRunResult):
     assignment: TaskAssignment | None = None
     profile: Profile | None = None
     step_patch: str | None = None
     step_diff_stat: str | None = None
     judgment: Judgment | None = None
+    observations: list[WorkspaceObservation] = Field(default_factory=list)
 
 
 class SwarmResult(BaseModel):
@@ -114,7 +123,7 @@ class AssignTaskArgs(BaseModel):
     )
     context: str = Field(
         default="",
-        description="Optional findings, file paths, line ranges, or prior changes the worker needs.",
+        description="Optional paths, lines or constraints. Avoid repeating the assignment or prior reports.",
     )
 
     @field_validator("prompt")
@@ -137,7 +146,11 @@ class FindFilesArgs(BaseModel):
 class SearchCodeArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=1, pattern=r"^[^\r\n]+$", description="Literal text to find within a single line.")
+    query: str = Field(
+        min_length=1,
+        pattern=r"^[^\r\n]+$",
+        description="Python regex per line, e.g. class.*ErrorHandler or allow|ignore. Escape literal punctuation.",
+    )
     path: str = Field(default=".", min_length=1, description="Repository-relative file or directory to search.")
     file_glob: str | None = Field(default=None, min_length=1, description="Only search files matching this glob.")
 

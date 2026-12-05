@@ -160,7 +160,7 @@ class ReadFileArgs(BaseModel):
 
     path: str = Field(min_length=1, description="Repository-relative file path to read.")
     start_line: int = Field(default=1, ge=1, description="1-indexed first line to read.")
-    end_line: int | None = Field(default=None, ge=1, description="Last line, inclusive. Defaults to a 120-line window.")
+    end_line: int | None = Field(default=None, ge=1, description="Last line, inclusive. Defaults to an 80-line window.")
 
     @model_validator(mode="after")
     def _check_line_range(self) -> Self:

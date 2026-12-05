@@ -6,15 +6,20 @@ Once a report identifies the cause, assign the patch and its check together.
 Reserve verify for a concrete unchecked behavior or regression risk.
 
 Workers receive the issue, changed files and recent reports. Point them to the
-exact path, finding or failure they should build on. Use the diff and actual
-command output to decide what to do next. A successful search or import is not a
-behavior check. If a relevant check failed and remains unresolved, assign the
-repair and rerun that check. If the patch and checks address the issue, finish.
+exact path, finding or failure they should build on. For fix and verify, always
+fill context with the exact path:lines, prior finding, or prior diff to build on;
+never send a fix or verify assignment with an empty context. Use the diff and
+actual command output to decide what to do next. A successful search or import is
+not a behavior check. If a relevant check failed and remains unresolved, assign
+the repair and rerun that check. If the patch and checks address the issue, finish.
 Report what changed, what actually ran and what remains uncertain.
 Hidden evaluation runs afterward.
 """
 
-_WORKSPACE_GUIDANCE = """Find the concrete function or execution path. Batch up to four independent
+_WORKSPACE_GUIDANCE = """Find the concrete function or execution path. Never run ls, cat, tree,
+pip show, or similar listing commands for exploration: use find_files to list files
+and search_code to locate symbols. Read only the specific window you need and never
+re-read a range already in the conversation. Batch up to four independent
 find_files, search_code or read_file calls in one turn when their arguments are
 already known. search_code uses Python regex per line, e.g. class.*ErrorHandler
 or allow|ignore. If a search yields nothing, change the pattern, scope or method.

@@ -575,7 +575,7 @@ def _numbered_window(contents: str, path: str, start: int, end: int | None, max_
     if start > total:
         raise ValueError(f"start_line={start} exceeds file length ({total} lines) in {path}")
     target_end = min(end, total) if end is not None else total
-    line_limit = 150 if end is not None else 120
+    line_limit = 80
     window_end = min(target_end, start + line_limit - 1)
 
     numbered = []
@@ -592,7 +592,7 @@ def _numbered_window(contents: str, path: str, start: int, end: int | None, max_
             reason = f"output limit {max_chars} chars" if last < window_end else f"max {line_limit} lines per read"
             parts.append(
                 f"[Stopped at line {last} of {total} ({reason}); "
-                f"call read_file with start_line={last + 1}, end_line={min(target_end, last + 120)} to continue]"
+                f"call read_file with start_line={last + 1}, end_line={min(target_end, last + 80)} to continue]"
             )
         output = "\n".join(parts)
         if len(output) <= max_chars:

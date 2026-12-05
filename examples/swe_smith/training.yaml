@@ -23,7 +23,7 @@ agents:
     google/gemma-4-26b-a4b-it: [0.048, 0.173]
   orchestrator:
     model: auto
-    max_turns: 8
+    max_turns: 7
     max_tokens: 4096
     temperature: ${actor_rollout_ref.rollout.temperature}
     reasoning: null
@@ -32,7 +32,7 @@ agents:
     base_url: https://vm-863041.tail2a708c.ts.net/v1
     api_key_env: OPENROUTER_API_KEY
     model: qwen/qwen3.7-flash
-    max_steps: 8
+    max_steps: 6
     max_tokens: 4096
     temperature: 0.7
     reasoning: {effort: low}
@@ -67,7 +67,7 @@ agents:
     eval_timeout: 600
     api_timeout: 120
     gateway_wait_s: 600
-    obs_char_cap: 3000
+    obs_char_cap: 1500
     f2p_only: true
     compress_traces: true
     image_cache_gib: 120

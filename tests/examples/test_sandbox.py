@@ -496,24 +496,24 @@ def test_read_file_returns_numbered_lines_and_validates_paths(box):
         assert expected in err
 
 
-def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
+def test_read_file_enforces_80_line_window_and_char_cap_on_line_boundary(box):
     workdir = workdir_of(box)
     (workdir / "many.py").write_text("".join(f"line_{i}\n" for i in range(1, 221)))
     win_out, win_rc = box.read_file("many.py", 1, 200, max_chars=6000)
     assert win_rc == 0
-    assert win_out.startswith("[many.py: lines 1-150 of 220]\n")
-    assert " 150 | line_150" in win_out
-    assert " 151 | line_151" not in win_out
+    assert win_out.startswith("[many.py: lines 1-80 of 220]\n")
+    assert " 80 | line_80" in win_out
+    assert " 81 | line_81" not in win_out
     assert win_out.endswith(
-        "[Stopped at line 150 of 220 (max 150 lines per read); "
-        "call read_file with start_line=151, end_line=200 to continue]"
+        "[Stopped at line 80 of 220 (max 80 lines per read); "
+        "call read_file with start_line=81, end_line=160 to continue]"
     )
 
     late_out, late_rc = box.read_file("many.py", start_line=200)
     assert late_rc == 0
     assert late_out.startswith("[many.py: lines 200-220 of 220]\n")
     default_out, rc = box.read_file("many.py")
-    assert rc == 0 and "start_line=121, end_line=220" in default_out
+    assert rc == 0 and "start_line=81, end_line=160" in default_out
 
     (workdir / "wide.py").write_text("".join(f"row_{i:02d} = {'x' * 70}\n" for i in range(1, 41)))
     cap_out, cap_rc = box.read_file("wide.py", 1, 40, max_chars=500)

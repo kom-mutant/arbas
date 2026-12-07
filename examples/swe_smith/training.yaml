@@ -33,11 +33,11 @@ agents:
     api_key_env: OPENROUTER_API_KEY
     model: deepseek/deepseek-v4.1-flash
     max_steps:
-      research: 5
-      fix: 11
-      verify: 5
+      research: 8
+      fix: 8
+      verify: 6
     max_tokens: 8192
-    temperature: 0.7
+    temperature: 0.6
     reasoning: {effort: low}
 
   oracle:
@@ -150,19 +150,46 @@ agentlightning:
     - "val/*"
     - rollouts/infrastructure_failures
     - rollouts/task_setup_failures
+    - rollouts/usage/subagent/cached_tokens
     - training/reward
+    - training/n_sample_trained
     - training/n_incomplete_groups
     - training/zero_variance_group_fraction
+    - training/n_all_failed_groups
+    - training/n_all_solved_groups
     - training/n_group_steps_skipped
+    - training/n_unmerged_rollouts
+    - training/n_trace_merge_mismatch_rows
+    - training/n_truncated_sample
+    - response_length/mean
+    - response_length/max
+    - response_length/clip_ratio
+    - response_length/training/avg_by_turn
+    - prompt_length/mean
+    - prompt_length/max
+    - critic/rewards/mean
+    - critic/rewards/max
+    - critic/advantages/max
+    - critic/advantages/min
     - actor/grad_norm
     - actor/loss
+    - actor/pg_loss
+    - actor/entropy_loss
+    - actor/pg_clipfrac
+    - actor/ppo_kl
     - actor/lr
+    - actor/perf/max_memory_allocated_gb
+    - rollout_corr/kl
+    - rollout_corr/rollout_is_mean
+    - rollout_corr/rollout_is_std
+    - rollout_corr/ppl_ratio
     - timing_s/step
     - timing_s/gen
     - timing_s/update_actor
     - timing_s/save_checkpoint
     - "timing/worker_*_s_per_rollout"
     - timing/rollout_queue_wait_s/p90
+    - perf/throughput
   checkpoint_retention: 1
   rollout_trace_limit_gib: 8
   complete_grpo_groups: true

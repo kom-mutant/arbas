@@ -791,7 +791,7 @@ def test_single_rollout_fetches_large_test_metadata_and_keeps_token_history(
     assert "def add" in first["content"]
     assert "return a - b" in second["content"]
     assert "Available turns including the final report: 20." in client.requests[0]["messages"][0]["content"]
-    assert "Tool turns remaining" not in second["content"]
+    assert second["content"].endswith("\n[Tool turns remaining: 18]")
     assert client.requests[2]["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4, 5, 6]
     saved = json.loads(rollout_result.read_text())
     assert saved["reward"] == pytest.approx(1.0 - 0.35 * 360 / 120_360)

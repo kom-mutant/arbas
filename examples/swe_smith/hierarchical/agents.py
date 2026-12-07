@@ -462,7 +462,7 @@ def _execute_workspace_calls(
     *,
     turns_remaining: int,
 ) -> None:
-    footer = f"\n[Tool turns remaining: {turns_remaining}]" if turns_remaining <= 2 else ""
+    footer = f"\n[Tool turns remaining: {turns_remaining}]"
     if len(calls) > _MAX_TOOL_BATCH:
         _tool_error(result, "multiple_calls")
         for call in calls:

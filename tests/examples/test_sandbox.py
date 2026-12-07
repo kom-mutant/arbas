@@ -636,6 +636,31 @@ def test_evaluate_without_fix_fails(box):
     assert result.reason.startswith("FAIL_TO_PASS 0/1 passed")
 
 
+@pytest.mark.parametrize(
+    "crashing_hook",
+    [
+        "def pytest_sessionfinish(session, exitstatus):\n    raise RuntimeError('reporting crashed')\n",
+        "def pytest_runtest_logstart(nodeid, location):\n"
+        "    if nodeid.endswith('::test_add_negative'):\n        raise RuntimeError('test runner crashed')\n",
+    ],
+    ids=["session-finish-crash", "partial-suite-crash"],
+)
+@pytest.mark.parametrize("fixed", [False, True], ids=["required-test-failed", "no-confirmed-failure"])
+def test_evaluator_preserves_only_confirmed_failure_when_pytest_crashes(tmp_path, crashing_hook, fixed):
+    meta = {"FAIL_TO_PASS": F2P, "PASS_TO_PASS": ["test_calc.py::test_add_negative"]}
+    box = make_sandbox(
+        tmp_path, F2P + meta["PASS_TO_PASS"], test_source=TEST_CALC, extra_files={"conftest.py": crashing_hook}
+    )
+    if fixed:
+        fix(box)
+    result = box.evaluate(meta, 60)
+    assert not result.resolved
+    assert result.infrastructure_error is fixed
+    assert result.test_counts is None
+    if not fixed:
+        assert result.reason.startswith("required test failed before pytest stopped: test_calc.py::test_add")
+
+
 @pytest.mark.parametrize("broken_source", ["def add(:\n", "from calc import nonexistent\n"])
 def test_evaluate_patch_that_breaks_collection_scores_zero(box, tmp_path, broken_source):
     baseline_dir = tmp_path / "baseline"
@@ -745,6 +770,22 @@ def test_evaluate_f2p_only_ignores_pass_to_pass_in_other_files(box):
     assert strict.resolved is False
     assert not strict.infrastructure_error
     assert strict.reason.endswith("PASS_TO_PASS 0/1 ok")
+
+
+def test_evaluate_groups_selected_nodes_by_file(box, monkeypatch):
+    received: list[str] = []
+    meta = {
+        "FAIL_TO_PASS": ["b.py::test_1", "a.py::test_1"],
+        "PASS_TO_PASS": ["b.py::test_2", "a.py::test_2"],
+    }
+
+    def fake_run(nodes, timeout, *, collect_only=False):
+        received[:] = nodes
+        return 0, {"passed": dict.fromkeys(nodes, True)}, ""
+
+    monkeypatch.setattr(box, "_run_pytest", fake_run)
+    assert box.evaluate(meta, 60, f2p_only=True).resolved is True
+    assert received == ["a.py::test_1", "a.py::test_2", "b.py::test_1", "b.py::test_2"]
 
 
 def test_evaluate_passes_large_test_list_on_stdin(box, monkeypatch):

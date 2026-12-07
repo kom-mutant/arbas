@@ -531,7 +531,9 @@ class ContainerSandbox:
         fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
         if not fail_to_pass:
             return Evaluation(False, "no FAIL_TO_PASS in eval meta", False, infrastructure_error=True)
-        rc, report, output = self._run_pytest(fail_to_pass + pass_to_pass, timeout)
+        # Keep nodes from the same test file contiguous so module-level state matches stock pytest.
+        selected = sorted(dict.fromkeys(fail_to_pass + pass_to_pass), key=lambda node: node.partition("::")[0])
+        rc, report, output = self._run_pytest(selected, timeout)
         collection_regression = False
         if rc in (2, 4) and report is not None and baseline_collects is not None:
             # A conftest import failure can stop pytest before any collection hook runs.
@@ -541,6 +543,8 @@ class ContainerSandbox:
         )
         if result.infrastructure_error:
             log.error("Evaluator: python=%s exit=%d pytest tail=%s", self.python, rc, output[-2000:])
+        elif result.test_counts is None:
+            log.warning("Evaluator: %s; pytest tail=%s", result.reason, output[-2000:])
         return result
 
     def collects_tests(self, nodes: list[str], timeout: int) -> bool:
@@ -557,9 +561,11 @@ class ContainerSandbox:
         flags = self._xdist_flag()
         if collect_only and flags.startswith("-n"):
             flags = "-n0"
+        # The grading suite selects explicit nodes. Snail's timing data is unused, and its
+        # pytest_unconfigure passes a plugin name as the plugin object to Pluggy.
         command = [
             "exec", self.python, "-I", "-B", "-c", _PYTEST_RUNNER, self.root,
-            "--color=no", "-p", "no:cacheprovider", *flags.split(),
+            "--color=no", "-p", "no:cacheprovider", "-p", "no:snail", *flags.split(),
         ]  # fmt: skip
         if collect_only:
             command.append("--collect-only")
@@ -592,6 +598,7 @@ import sys
 import pytest
 
 passed = {}
+failed = set()
 sys.path.insert(0, sys.argv.pop(1))
 
 @pytest.hookimpl(optionalhook=True)
@@ -600,14 +607,22 @@ def pytest_xdist_setupnodes(specs):
         spec.python = shlex.quote(sys.executable) + " -I -B"
 
 def pytest_runtest_logreport(report):
+    if report.failed:
+        failed.add(report.nodeid)
     if report.when == "call" or not report.passed:
         xfail = hasattr(report, "wasxfail")
         successful = (report.passed and not xfail) or (report.skipped and xfail)
         passed[report.nodeid] = passed.get(report.nodeid, True) and successful
 
 nodes = json.load(sys.stdin)
-exit_code = pytest.main([*sys.argv[1:], *nodes], plugins=[sys.modules[__name__]])
-print("\\n" + REPORT_PREFIX + json.dumps({"passed": passed}), flush=True)
+exit_code = None
+try:
+    exit_code = pytest.main([*sys.argv[1:], *nodes], plugins=[sys.modules[__name__]])
+finally:
+    report = {"passed": passed}
+    if exit_code is None or exit_code == pytest.ExitCode.INTERNAL_ERROR:
+        report.update(interrupted=True, failed=sorted(failed))
+    print("\\n" + REPORT_PREFIX + json.dumps(report), flush=True)
 raise SystemExit(exit_code)
 """
 )
@@ -722,6 +737,13 @@ def _grade(
         return Evaluation(False, f"EVAL TIMEOUT after {timeout}s", True, True)
     if report is None:
         return Evaluation(False, f"pytest did not return test results (exit {rc})", False, True)
+    if report.get("interrupted"):
+        # A recorded required failure determines the binary outcome even if the suite stopped early.
+        required = set(fail_to_pass + pass_to_pass)
+        for node in report["failed"]:
+            if node in required or node.partition("::")[0] in required:
+                return Evaluation(False, f"required test failed before pytest stopped: {node} (exit {rc})", False)
+        return Evaluation(False, f"pytest was interrupted before a reliable test result (exit {rc})", False, True)
     if rc not in (0, 1) and not collection_regression:
         return Evaluation(False, f"pytest execution failed (exit {rc})", False, True)
     statuses = report["passed"]

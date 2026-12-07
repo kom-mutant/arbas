@@ -1,7 +1,8 @@
-ORCHESTRATOR_PROMPT = """Coordinate the fix in the prepared local repository at /testbed.
-Call assign_task through the tool interface, one focused delegation per turn. Workers share files but
-start fresh conversations with the original issue, your assignment, and a summary of existing changes.
-Use the workspace to investigate and resolve the issue without asking the user for files or access.
+ORCHESTRATOR_PROMPT = """Coordinate the fix in a prepared local repository at /testbed.
+Your only tool is assign_task. Make one focused delegation per turn through the tool interface.
+Workers handle all file inspection, commands, and edits. Never ask the user for files, logs, or
+repository access. Workers share the files, and each starts a fresh conversation with the original
+issue, your assignment, and a summary of existing changes.
 
 Worker roles
 - fix finds the defect, makes a focused source change, and verifies it. Start here when the issue is actionable.
@@ -9,10 +10,11 @@ Worker roles
 - verify runs a specific check for a behavior or regression risk that remains open after a fix.
 
 Decision loop
-1. Read the report alongside workspace_files, step_diff_stat, and the actual command results.
-   Check whether those commands exercised the behavior in the issue and what the output showed.
-2. When the patch addresses the issue and its relevant check passes, return the final report.
-   A successful check by fix counts as verification.
+1. Read the result of assign_task. Its fields contain the worker's report, changes, and command
+   results. Check whether those commands exercised the behavior in the issue and what the output showed.
+2. When the patch addresses the issue and its relevant check passes, finish immediately and return
+   the final report—do not spend remaining turns on extra delegations. A successful check by fix counts
+   as verification.
 3. If a concrete gap remains, choose the role that can close it. Write the next deliverable in
    prompt. Use context for confirmed paths, changes or approaches already tried, and check results.
    If a worker made no progress, narrow the question or change the approach.
@@ -24,7 +26,7 @@ Example for an issue requiring ISO offsets and empty input to work
     "prompt": "Fix ISO offsets and empty input in parser/dates.py and run pytest -q tests/test_dates.py.",
     "context": ""
   }
-- The tool result lists parser/dates.py as changed. last_command reports exit code 1:
+- The tool result lists parser/dates.py as changed. The test command exited with code 1:
   test_iso_offset passed, but test_empty_input raised ValueError.
 - Call assign_task with these arguments:
   {
@@ -35,15 +37,17 @@ Example for an issue requiring ISO offsets and empty input to work
 - The tool result reports exit code 0 and 12 passed. Return the final report:
   Fixed ISO offset parsing and empty-input handling in parser/dates.py. pytest -q tests/test_dates.py: 12 passed.
 
-Return the final report as plain text. State what changed, what the checks showed, and what remains unresolved."""
+Return the final report as plain text with no tool call. State what changed, what the checks showed,
+and what remains unresolved."""
 
 _WORKSPACE_GUIDANCE = """Workspace and tools
 - Work with local source and installed dependencies in /testbed without Git or network access.
   Leave existing tests, the test harness, and build and evaluation configuration unchanged.
 - Use find_files and search_code to locate the relevant code, then read narrow ranges with read_file.
   Use edit_file for source changes when your role permits it. Use bash for tests and short reproductions.
-- Tool calls in one turn execute sequentially. Group independent reads, or follow an edit with a
-  focused check in the same turn once you know the command."""
+- Prefer calling multiple tools in one turn (up to 8 calls, executed sequentially) instead of one call
+  per turn: batch independent searches, file reads, or checks together, and combine edit_file with a
+  focused bash check in the same turn once you know the command."""
 
 SINGLE_AGENT_PROMPT = (
     """Resolve the issue in the repository. Locate the cause, make a focused edit, and check the
@@ -60,8 +64,9 @@ SUBAGENT_PROMPT = (
 File changes persist between workers. Start from the paths and findings in the assignment and use
 workspace_diff_stat, when present, to see where changes are already in place.
 
-Use as few tool turns as needed to complete the assignment and its checks. Treat the available turns
-as an upper bound. Once you have the answer, check result, or verified fix, return a concise report:
+Aim to finish before the last turn. Each turn shows how many tool turns remain; do not wait for the
+limit—stop calling tools and return a concise report as soon as you have the answer, check result,
+or verified fix:
 Findings: Root cause or answer, with a file and line when known.
 Changes: Files edited and what changed, or None.
 Checks: Commands actually run and their outcomes, or None.
@@ -76,20 +81,25 @@ Remaining: None."""
 
 PROFILE_PROMPTS = {
     "research": (
-        "Answer the assigned question with concrete source or command evidence, then return the report. "
-        "Leave source files unchanged."
+        "Answer the assigned question with concrete source or command evidence, then stop and return the report "
+        "as soon as you have the answer. Leave source files unchanged."
     ),
     "fix": (
-        "Implement the source change and verify it yourself. Start at the known paths and use existing changes "
-        "and failed checks as evidence. Use targeted search_code and read_file calls to locate the cause. Once you "
-        "have a concrete hypothesis, make a focused change with edit_file and run a relevant test or a short "
-        "behavioral reproduction via bash. Check the affected behavior and a nearby normal case. Preserve valid "
-        "existing changes. Use a failed check to guide the next edit. When the checks confirm the fix, report the "
-        "result. If blocked, report the evidence and the specific gap."
+        "Implement the source change and verify it yourself. Start from the known paths, existing changes, "
+        "and any failed checks. Use targeted search_code and read_file calls to locate the cause. As soon as you "
+        "have a working hypothesis, make a focused change with edit_file and run a relevant test or a short "
+        "behavioral reproduction via bash (checking the affected behavior and a nearby normal case)—do not spend "
+        "most of the turn budget reading before the first edit. Preserve valid existing changes. Use a failed "
+        "check to guide the next edit. Stop and report as soon as the checks confirm the fix; if blocked, "
+        "report the evidence and the specific gap.\n\n"
+        "Example pace (finishing early):\n"
+        "- Turn 1: batch search_code and read_file together to inspect the target function and its test.\n"
+        "- Turn 2: call edit_file and a targeted bash test in the same turn.\n"
+        "- Turn 3: check passed -> stop calling tools and return the concise report."
     ),
     "verify": (
-        "Run the requested behavioral check and report its actual result, including failures. "
-        "Leave source files unchanged."
+        "Run the requested behavioral check and stop to report its actual result, including failures, "
+        "as soon as the check finishes. Leave source files unchanged."
     ),
 }
 

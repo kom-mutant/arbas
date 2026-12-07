@@ -5,7 +5,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .types import ModelSettings
+from .types import ModelSettings, Profile
 
 
 class OrchestratorSettings(ModelSettings):
@@ -20,7 +20,25 @@ class SubagentSettings(ModelSettings):
 
     base_url: str
     api_key_env: str | None = Field(default=None, min_length=1)
-    max_steps: int = Field(ge=2)
+    max_steps: int | dict[Profile, int]
+
+    @field_validator("max_steps")
+    @classmethod
+    def _check_max_steps(cls, value: int | dict[Profile, int]) -> int | dict[Profile, int]:
+        if isinstance(value, int):
+            if value < 2:
+                raise ValueError(f"max_steps must be >= 2, got {value}")
+            return value
+        expected = {"research", "fix", "verify"}
+        if set(value) != expected:
+            raise ValueError(f"max_steps mapping must define exactly {sorted(expected)}, got {sorted(value)}")
+        for profile, steps in value.items():
+            if steps < 2:
+                raise ValueError(f"max_steps[{profile!r}] must be >= 2, got {steps}")
+        return value
+
+    def max_steps_for(self, profile: Profile) -> int:
+        return self.max_steps if isinstance(self.max_steps, int) else self.max_steps[profile]
 
 
 class JudgeSettings(ModelSettings):

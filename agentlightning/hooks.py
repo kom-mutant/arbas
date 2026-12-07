@@ -22,6 +22,13 @@ class RolloutHooks:
     def on_startup(self, store: Any | None = None) -> None:
         """Initialize hook state once after startup."""
 
+    def on_step_batches(
+        self,
+        current_batch: dict[str, Any],
+        next_batch: dict[str, Any] | None = None,
+    ) -> None:
+        """Run before rollouts are enqueued for the current step's batch."""
+
     def on_enqueue(self, request: RolloutCreate) -> RolloutCreate:
         """Transform a rollout request before it is persisted."""
         return request
@@ -32,12 +39,24 @@ class RolloutHooks:
     def on_failed(self, rollout: Rollout, store: TraceWriter) -> None:
         """Run after a rollout transitions to FAILED."""
 
+    def on_shutdown(self) -> None:
+        """Release hook background resources when training finishes."""
+
 
 def load_hooks(path: str) -> RolloutHooks:
-    """Load the single ``RolloutHooks`` subclass from a Python file."""
+    """Load a ``RolloutHooks`` subclass from ``module:ClassName`` or a Python file."""
+    import importlib
     import importlib.util
     import inspect
     from pathlib import Path
+
+    if ":" in path and not Path(path).exists():
+        module_name, _, class_name = path.partition(":")
+        module = importlib.import_module(module_name)
+        hook_cls = getattr(module, class_name, None)
+        if not inspect.isclass(hook_cls) or not issubclass(hook_cls, RolloutHooks) or hook_cls is RolloutHooks:
+            raise ValueError(f"{path!r} is not a RolloutHooks subclass")
+        return hook_cls()
 
     module_path = Path(path).resolve()
     if not module_path.exists():

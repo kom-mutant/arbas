@@ -146,6 +146,9 @@ def run_train(
             "TENSORBOARD_DIR": str(tensorboard_dir),
             "ARBAS_STOP_FILE": os.environ.get("ARBAS_STOP_FILE") or str(run_tmp / "stop-after-step"),
         }
+        if not remote:
+            trainer_env["ARBAS_PREFETCH_LOCAL_IMAGES"] = "1"
+            trainer_env["ARBAS_IMAGE_CACHE_GIB"] = str(sandbox_cfg.image_cache_gib)
         if cpath:
             trainer_env["CPATH"] = cpath
         print(f"Trainer log: {trainer_log}", flush=True)

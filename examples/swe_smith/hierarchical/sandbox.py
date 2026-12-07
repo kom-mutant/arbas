@@ -118,6 +118,16 @@ class ContainerSandbox:
                     check=True,
                     stdout=subprocess.DEVNULL,
                 )  # fmt: skip
+            if self.image.removesuffix(":latest") == "swebench/swesmith.x86_64.sunpy_1776_sunpy.f8edfd5c":
+                # The stock SunPy image uses an expired Astropy table and elevates its warning to an error.
+                self._run_python(
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    "from astropy.utils import iers\n"
+                    "Path(iers.IERS_LEAP_SECOND_FILE).write_bytes(sys.stdin.buffer.read())",
+                    self.root,
+                    stdin=Path(__file__).with_name("Leap_Second.dat").read_bytes(),
+                )
         except BaseException:
             self._close_reaper(reaper)
             raise
@@ -389,11 +399,10 @@ class ContainerSandbox:
                 self._run(["tar", "-xmf", "-", "-C", self.root], stdin=archive, timeout=60)
 
     def _xdist_flag(self) -> str:
-        workers = max(1, int(self.cpus))
-        if workers < 2:
-            return "-p no:xdist"
+        workers = int(self.cpus)
         has_xdist = self.run_bash(f"{self.python} -I -B -c 'import xdist'", 30)[1] == 0
-        return f"-n{workers}" if has_xdist else "-p no:xdist"
+        # pytest.ini can use --dist even when only one CPU is available.
+        return f"-n{workers if workers > 1 else 0}" if has_xdist else "-p no:xdist"
 
     def evaluate(self, eval_meta: dict[str, Any], timeout: int, *, f2p_only: bool = True) -> Evaluation:
         fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
@@ -575,7 +584,7 @@ def _numbered_window(contents: str, path: str, start: int, end: int | None, max_
     if start > total:
         raise ValueError(f"start_line={start} exceeds file length ({total} lines) in {path}")
     target_end = min(end, total) if end is not None else total
-    line_limit = 80
+    line_limit = 150
     window_end = min(target_end, start + line_limit - 1)
 
     numbered = []
@@ -592,7 +601,7 @@ def _numbered_window(contents: str, path: str, start: int, end: int | None, max_
             reason = f"output limit {max_chars} chars" if last < window_end else f"max {line_limit} lines per read"
             parts.append(
                 f"[Stopped at line {last} of {total} ({reason}); "
-                f"call read_file with start_line={last + 1}, end_line={min(target_end, last + 80)} to continue]"
+                f"call read_file with start_line={last + 1}, end_line={min(target_end, last + line_limit)} to continue]"
             )
         output = "\n".join(parts)
         if len(output) <= max_chars:

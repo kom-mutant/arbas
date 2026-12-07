@@ -12,6 +12,17 @@ _MAX_FILE_BYTES = 2 * 1024**2
 _TRUNCATED = "[Results truncated. Narrow the path or pattern.]"
 
 
+def _matches_pattern(relative, name, pattern):
+    if not pattern:
+        return True
+    posix = relative.as_posix()
+    if "/" in pattern:
+        return fnmatchcase(posix, pattern)
+    if any(ch in pattern for ch in "*?["):
+        return fnmatchcase(name, pattern)
+    return name == pattern or pattern in relative.parts or pattern in posix
+
+
 def matching_files(root, scope, pattern):
     entries = [(scope.parent, [], [scope.name])] if scope.is_file() else os.walk(scope)
     for directory, dirs, files in entries:
@@ -19,8 +30,7 @@ def matching_files(root, scope, pattern):
         for name in sorted(files):
             file = Path(directory) / name
             relative = file.relative_to(root)
-            match = relative.as_posix() if pattern and "/" in pattern else name
-            if name in _EXCLUDED or (pattern and not fnmatchcase(match, pattern)):
+            if name in _EXCLUDED or not _matches_pattern(relative, name, pattern):
                 continue
             if not file.is_symlink() and file.is_file():
                 yield file, relative.as_posix()

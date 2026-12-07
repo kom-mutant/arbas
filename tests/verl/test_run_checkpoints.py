@@ -22,11 +22,12 @@ def _write_checkpoint(root: Path, step: int) -> None:
     (checkpoint / "data.pt").write_bytes(b"dataset state")
 
 
-def test_interrupted_checkpoint_preserves_weights_and_router_state(tmp_path):
+@pytest.mark.parametrize("keep", [1, 2])
+def test_interrupted_checkpoint_preserves_weights_and_router_state(tmp_path, keep):
     root = tmp_path / "checkpoints"
     oracle = tmp_path / "linucb.pkl"
     oracle.write_bytes(b"router at step 1")
-    first = publish_checkpoint(root, 1, 1, lambda staging: _write_checkpoint(staging, 1), oracle)
+    first = publish_checkpoint(root, 1, 1, lambda staging: _write_checkpoint(staging, 1), oracle, keep=keep)
 
     oracle.write_bytes(b"uncommitted router update")
 
@@ -35,7 +36,7 @@ def test_interrupted_checkpoint_preserves_weights_and_router_state(tmp_path):
         raise RuntimeError("checkpoint writer stopped")
 
     with pytest.raises(RuntimeError, match="checkpoint writer stopped"):
-        publish_checkpoint(root, 2, 1, interrupted, oracle)
+        publish_checkpoint(root, 2, 1, interrupted, oracle, keep=keep)
 
     abandoned = root / ".checkpoint-abandoned"
     _write_checkpoint(abandoned, 3)
@@ -48,16 +49,21 @@ def test_interrupted_checkpoint_preserves_weights_and_router_state(tmp_path):
     assert oracle.read_bytes() == b"router at step 1"
 
 
-def test_retention_keeps_two_complete_checkpoints_and_rejects_missing_rank_state(tmp_path):
+@pytest.mark.parametrize("keep", [1, 2])
+def test_retention_prunes_complete_checkpoints_and_rejects_missing_rank_state(tmp_path, keep):
     for step in range(1, 4):
-        publish_checkpoint(tmp_path, step, 1, lambda staging, current=step: _write_checkpoint(staging, current), None)
+        publish_checkpoint(
+            tmp_path, step, 1, lambda staging, current=step: _write_checkpoint(staging, current), None, keep=keep
+        )
 
-    latest, previous = complete_checkpoints(tmp_path)
-    assert (latest.name, previous.name) == ("global_step_3", "global_step_2")
+    latest, *previous = complete_checkpoints(tmp_path)
+    assert latest.name == "global_step_3"
+    assert [path.name for path in previous] == (["global_step_2"] if keep == 2 else [])
     assert not (tmp_path / "global_step_1").exists()
+    assert (tmp_path / "global_step_2").exists() == (keep == 2)
 
     (latest / "actor/extra_state_world_size_1_rank_0.pt").unlink()
-    assert complete_checkpoints(tmp_path) == [previous]
+    assert complete_checkpoints(tmp_path) == previous
 
 
 def test_trace_pruning_preserves_the_recent_episode_and_an_inflight_worker(tmp_path):

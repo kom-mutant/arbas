@@ -175,6 +175,12 @@ def build_config(
             config.agentlightning.oracle_state_path = str(run_dir / "oracle" / "linucb.pkl")
     if stop_file := os.environ.get("ARBAS_STOP_FILE"):
         config.agentlightning.stop_file = stop_file
+    if (
+        os.environ.get("ARBAS_PREFETCH_LOCAL_IMAGES") == "1"
+        and not config.agentlightning.get("hooks")
+        and int(os.environ.get("ARBAS_IMAGE_CACHE_GIB") or 0) > 0
+    ):
+        config.agentlightning.hooks = "examples.swe_smith.pull_images:ImagePrefetchHook"
 
     env_vars = OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars")
     if env_vars is not None and env_vars.get("MAX_JOBS") is not None:

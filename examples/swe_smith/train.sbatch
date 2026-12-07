@@ -4,7 +4,7 @@
 #SBATCH --gres=gpu:h200:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
-#SBATCH --mem=112G
+#SBATCH --mem=128G
 #SBATCH --time=3-00:00:00
 #SBATCH --signal=B:USR1@3600
 #SBATCH --requeue

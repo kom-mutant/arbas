@@ -496,24 +496,24 @@ def test_read_file_returns_numbered_lines_and_validates_paths(box):
         assert expected in err
 
 
-def test_read_file_enforces_80_line_window_and_char_cap_on_line_boundary(box):
+def test_read_file_enforces_150_line_window_and_char_cap_on_line_boundary(box):
     workdir = workdir_of(box)
     (workdir / "many.py").write_text("".join(f"line_{i}\n" for i in range(1, 221)))
     win_out, win_rc = box.read_file("many.py", 1, 200, max_chars=6000)
     assert win_rc == 0
-    assert win_out.startswith("[many.py: lines 1-80 of 220]\n")
-    assert " 80 | line_80" in win_out
-    assert " 81 | line_81" not in win_out
+    assert win_out.startswith("[many.py: lines 1-150 of 220]\n")
+    assert " 150 | line_150" in win_out
+    assert " 151 | line_151" not in win_out
     assert win_out.endswith(
-        "[Stopped at line 80 of 220 (max 80 lines per read); "
-        "call read_file with start_line=81, end_line=160 to continue]"
+        "[Stopped at line 150 of 220 (max 150 lines per read); "
+        "call read_file with start_line=151, end_line=200 to continue]"
     )
 
     late_out, late_rc = box.read_file("many.py", start_line=200)
     assert late_rc == 0
     assert late_out.startswith("[many.py: lines 200-220 of 220]\n")
     default_out, rc = box.read_file("many.py")
-    assert rc == 0 and "start_line=81, end_line=160" in default_out
+    assert rc == 0 and "start_line=151, end_line=220" in default_out
 
     (workdir / "wide.py").write_text("".join(f"row_{i:02d} = {'x' * 70}\n" for i in range(1, 41)))
     cap_out, cap_rc = box.read_file("wide.py", 1, 40, max_chars=500)
@@ -539,6 +539,7 @@ def test_search_tools_filter_files_match_regex_and_stay_in_workspace(bare):
     (root / "link.py").symlink_to(outside)
 
     assert bare.find_files("pkg/*.py") == ("pkg/binary.py\npkg/main.py", 0)
+    assert bare.find_files("pkg") == ("pkg/binary.py\npkg/extra.txt\npkg/main.py", 0)
     matches, rc = bare.search_code(r"items\[0\]", file_glob="*.py")
     assert rc == 0
     assert matches.startswith("pkg/main.py:2: ")
@@ -682,8 +683,8 @@ def test_evaluate_scales_xdist_workers_with_container_cpus(box, monkeypatch):
     monkeypatch.setattr(box, "_exec", fake_exec)
     box.cpus = 1.0
     assert box.evaluate(EVAL_META, 60).resolved is True
-    assert len(calls) == 1
-    assert "-p no:xdist" in calls[0]
+    assert len(calls) == 2
+    assert "-n0" in calls[1]
 
     calls.clear()
     box.cpus = 3.5
@@ -717,7 +718,9 @@ def test_evaluate_passes_large_test_list_on_stdin(box, monkeypatch):
     nodes = [f"test_calc.py::test_case_{index}_{'x' * 100}" for index in range(1500)]
     monkeypatch.setattr(box, "_restore_harness", lambda: None)
 
-    def evaluate(argv, *, stdin, timeout):
+    def evaluate(argv, *, stdin=None, timeout):
+        if "import xdist" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 1, b"", b"No module named 'xdist'")
         assert len(stdin) > 128 * 1024
         assert json.loads(stdin) == nodes
         assert nodes[0] not in argv[-1]

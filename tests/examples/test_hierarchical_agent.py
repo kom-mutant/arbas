@@ -1368,7 +1368,7 @@ def test_openrouter_preflight_sends_runtime_parameters(monkeypatch, config_name)
     subagents, judge = requests[:-1], requests[-1]
     assert [request["model"] for request in subagents] == settings.oracle.models
     for request in subagents:
-        assert request["max_tokens"] == 4096
+        assert request["max_tokens"] == 8192
         assert request["temperature"] == settings.subagent.temperature
         assert request["reasoning"] == {"effort": "low"}
         assert request["provider"] == OPENROUTER_PROVIDER
@@ -1573,15 +1573,9 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     first_worker_payload = json.loads(worker.requests[0]["messages"][1]["content"])
     second_worker_payload = json.loads(worker.requests[3]["messages"][1]["content"])
     assert first_worker_payload["workspace_files"] == []
-    assert "prior_progress" not in first_worker_payload
     assert second_worker_payload["workspace_files"] == ["M\tcalc.py"]
-    assert second_worker_payload["prior_progress"] == [
-        {
-            "profile": "fix",
-            "status": "completed",
-            "summary": "First change",
-        }
-    ]
+    assert "prior_progress" not in second_worker_payload
+    assert "current_patch" not in second_worker_payload
 
     first_root_tool_reply = json.loads(root.requests[1]["messages"][-1]["content"])
     assert "calc.py" in first_root_tool_reply["step_diff_stat"]
@@ -1594,10 +1588,10 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     assert "+++ b/notes.txt" in final_patch
 
 
-def test_subagent_batches_up_to_four_reads_and_rejects_mixed_or_oversized_batches(task, config, sandbox):
+def test_subagent_executes_mixed_batches_sequentially_and_rejects_oversized_batches(task, config, sandbox):
     sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
     workdir = Path(sandbox.root)
-    for idx in range(1, 6):
+    for idx in range(1, 10):
         (workdir / f"f{idx}.py").write_text(f"VAL_{idx} = {idx}\n")
 
     client = Client(
@@ -1606,48 +1600,52 @@ def test_subagent_batches_up_to_four_reads_and_rejects_mixed_or_oversized_batche
                 calls=[
                     ("find_files", {"pattern": "f1.py"}),
                     ("search_code", {"query": "VAL_2", "file_glob": "f2.py"}),
-                    ("read_file", {"path": "f3.py"}),
-                    ("read_file", {"path": "f4.py"}),
-                ]
-            ),
-            reply(calls=[("read_file", {"path": f"f{idx}.py"}) for idx in range(1, 6)]),
-            reply(
-                calls=[
                     ("read_file", {"path": "calc.py"}),
                     ("edit_file", {"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"}),
+                    ("bash", {"command": "python3 -c 'import calc; assert calc.add(2, 3) == 5; print(\"OK\")'"}),
                 ]
             ),
-            reply(
-                calls=[
-                    ("read_file", {"path": "calc.py"}),
-                    ("bash", {"command": "touch forbidden_mixed"}),
-                ]
-            ),
-            reply(
-                tool="edit_file",
-                arguments={"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"},
-            ),
-            reply("Fixed calc.py after reading f1..f4"),
+            reply(calls=[("read_file", {"path": f"f{idx}.py"}) for idx in range(1, 10)]),
+            reply("Fixed calc.py and verified in one mixed batch"),
         ]
     )
     worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
     result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
 
     assert result.status == "completed"
-    assert result.steps_taken == 6
-    assert result.tool_errors == {"multiple_calls": 3}
-    assert not (workdir / "forbidden_mixed").exists()
+    assert result.steps_taken == 3
+    assert result.tool_errors == {"multiple_calls": 1}
     assert "return a + b" in (workdir / "calc.py").read_text()
 
     tool_msgs = [m for m in result.messages if m["role"] == "tool"]
-    assert len(tool_msgs) == 4 + 5 + 2 + 2 + 1
-    assert [m["tool_call_id"] for m in tool_msgs[:4]] == ["call-1", "call-2", "call-3", "call-4"]
+    assert len(tool_msgs) == 5 + 9
+    assert [m["tool_call_id"] for m in tool_msgs[:5]] == ["call-1", "call-2", "call-3", "call-4", "call-5"]
     assert tool_msgs[0]["content"] == "f1.py"
-    assert all(f"VAL_{idx}" in tool_msgs[idx - 1]["content"] for idx in range(2, 5))
-    assert tool_msgs[:4] == client.requests[1]["messages"][-4:]
-    assert sum(len(msg["content"]) for msg in tool_msgs[:4]) <= 2 * config.sandbox.obs_char_cap
-    assert sum("Tool turns remaining" in msg["content"] for msg in tool_msgs[:4]) == 1
-    assert all("Only read-only tools" in m["content"] for m in tool_msgs[4:13])
+    assert "VAL_2" in tool_msgs[1]["content"]
+    assert "return a - b" in tool_msgs[2]["content"]
+    assert "Updated calc.py" in tool_msgs[3]["content"]
+    assert "OK" in tool_msgs[4]["content"]
+    assert tool_msgs[:5] == client.requests[1]["messages"][-5:]
+    assert sum("Tool turns remaining" in msg["content"] for msg in tool_msgs[:5]) == 1
+    assert all("At most 8 tool calls" in m["content"] for m in tool_msgs[5:])
+
+
+def test_profile_max_steps_and_validation_error_field_names(config, sandbox):
+    config.subagent.max_steps = {"fix": 11, "research": 7, "verify": 7}
+    assert config.subagent.max_steps_for("fix") == 11
+    assert config.subagent.max_steps_for("research") == 7
+    assert config.subagent.max_steps_for("verify") == 7
+
+    root = Client(
+        [
+            reply(tool="assign_task", arguments={"profile": "fix"}),
+            reply("Done"),
+        ]
+    )
+    swarm = Orchestrator(config, root, Client([]), sandbox).run("Issue")
+    assert swarm.orchestrator.tool_errors == {"invalid_arguments": 1}
+    tool_reply = next(m["content"] for m in swarm.orchestrator.messages if m["role"] == "tool")
+    assert "prompt:" in tool_reply and "Field required" in tool_reply
 
 
 def test_readonly_profiles_reject_edit_file_and_orchestrator_rejects_parallel_assign_task(config, sandbox):

@@ -171,3 +171,162 @@ def test_prepare_images_and_main_pull_unique_images_and_fail_on_error(monkeypatc
     monkeypatch.setattr(sys, "argv", ["pull_images.py", "--image", "repo/missing"])
     with pytest.raises(SystemExit, match="Failed to prepare SWE-smith images: repo/missing"):
         pull_images.main()
+
+
+def test_cached_image_pulls_distinct_images_in_parallel(tmp_path, monkeypatch) -> None:
+    import threading
+
+    images: set[str] = set()
+    lock = threading.Lock()
+    pull_barrier = threading.Barrier(2, timeout=2.0)
+
+    def docker(argv, **_):
+        match argv[1:]:
+            case ["info", "--format", "{{.DockerRootDir}}"]:
+                return b"/docker-root"
+            case ["image", "inspect", "--format", "{{.Size}}", _]:
+                return b"100"
+            case ["image", "inspect", name]:
+                with lock:
+                    return subprocess.CompletedProcess(argv, int(name not in images))
+            case ["pull", name]:
+                pull_barrier.wait()
+                with lock:
+                    images.add(name)
+                return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+            case ["ps", "-aq", "--filter", _]:
+                return b""
+        pytest.fail(f"Unexpected Docker command: {argv}")
+
+    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
+    monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
+
+    errors: list[BaseException] = []
+
+    def worker(name: str) -> None:
+        try:
+            with pull_images.cached_image(name, 1000):
+                pass
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(img,)) for img in ("repo/a", "repo/b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert errors == []
+    assert images == {"repo/a", "repo/b"}
+
+
+def test_cached_image_use_lock_prevents_eviction_while_lru_evicts_unused(tmp_path, monkeypatch) -> None:
+    import json
+    import threading
+    import time
+
+    images: set[str] = {"repo/old", "repo/active"}
+    removed: list[str] = []
+
+    def docker(argv, **_):
+        match argv[1:]:
+            case ["info", "--format", "{{.DockerRootDir}}"]:
+                return b"/docker-root"
+            case ["image", "inspect", "--format", "{{.Size}}", _]:
+                return b"60"
+            case ["image", "inspect", name]:
+                return subprocess.CompletedProcess(argv, int(name not in images))
+            case ["pull", name]:
+                images.add(name)
+                return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+            case ["ps", "-aq", "--filter", _]:
+                return b""
+            case ["image", "rm", name]:
+                images.discard(name)
+                removed.append(name)
+                return subprocess.CompletedProcess(argv, 0)
+        pytest.fail(f"Unexpected Docker command: {argv}")
+
+    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
+    monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
+
+    with pull_images.cached_image("repo/active", 120):
+        pass
+    time.sleep(0.01)
+    with pull_images.cached_image("repo/old", 120):
+        pass
+    (index,) = tmp_path.glob("arbas-images-*/index.json")
+    entries = json.loads(index.read_text())
+    entries["repo/active"][1] = 1.0
+    entries["repo/old"][1] = 2.0
+    index.write_text(json.dumps(entries))
+
+    pinned = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def hold_active() -> None:
+        try:
+            with pull_images.cached_image("repo/active", 120):
+                pinned.set()
+                assert release.wait(timeout=5)
+        except BaseException as exc:
+            errors.append(exc)
+
+    holder = threading.Thread(target=hold_active)
+    holder.start()
+    try:
+        assert pinned.wait(timeout=5)
+        with pull_images.cached_image("repo/new", 120):
+            assert "repo/active" in images
+            assert "repo/new" in images
+    finally:
+        release.set()
+        holder.join(timeout=5)
+    assert errors == []
+    assert removed == ["repo/old"]
+    assert images == {"repo/active", "repo/new"}
+
+
+def test_prefetch_images_skips_cleanly_when_active_images_fill_cache(tmp_path, monkeypatch) -> None:
+    import json
+
+    images: set[str] = {"repo/active1", "repo/active2"}
+    removed: list[str] = []
+
+    def docker(argv, **_):
+        match argv[1:]:
+            case ["info", "--format", "{{.DockerRootDir}}"]:
+                return b"/docker-root"
+            case ["image", "inspect", "--format", "{{.Size}}", _]:
+                return b"60"
+            case ["image", "inspect", name]:
+                return subprocess.CompletedProcess(argv, int(name not in images))
+            case ["pull", name]:
+                images.add(name)
+                return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+            case ["ps", "-aq", "--filter", expr]:
+                _, _, name = expr.partition("=")
+                return b"cid-1\n" if name in {"repo/active1", "repo/active2"} else b""
+            case ["image", "rm", name]:
+                images.discard(name)
+                removed.append(name)
+                return subprocess.CompletedProcess(argv, 0)
+        pytest.fail(f"Unexpected Docker command: {argv}")
+
+    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
+    monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
+
+    with pull_images.cached_images(["repo/active1", "repo/active2"], 120):
+        pass
+
+    results = pull_images.prefetch_images(["repo/next"], cache_bytes=120)
+    assert len(results) == 1
+    assert results[0].image == "repo/next"
+    assert results[0].status == "skipped"
+    assert removed == ["repo/next"]
+    assert images == {"repo/active1", "repo/active2"}
+    (index,) = tmp_path.glob("arbas-images-*/index.json")
+    assert set(json.loads(index.read_text())) == {"repo/active1", "repo/active2"}

@@ -80,7 +80,6 @@ class Orchestrator:
             assignment,
             settings,
             workspace_files=self._workspace_files,
-            prior_progress=self._prior_progress(),
         )
         after_tree, self._workspace_files = _try_snapshot_tree(self.sandbox, f"after {agent_name}")
         if self._prev_tree is not None and after_tree is not None:
@@ -93,16 +92,6 @@ class Orchestrator:
         self.assignments.append(result)
         return result
 
-    def _prior_progress(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "profile": report.profile,
-                "status": report.status,
-                "summary": report.summary[:450],
-            }
-            for report in self.assignments[-2:]
-        ]
-
     def run(self, problem: str) -> SwarmResult:
         started = time.perf_counter()
         single = self.config.agent_mode == "single"
@@ -112,9 +101,15 @@ class Orchestrator:
         tools = [_tool_schema(name, *_WORKER_TOOLS[name]) for name in tool_names] if single else ORCHESTRATOR_TOOLS
         max_turns = self.config.single_max_turns if single else self.config.orchestrator.max_turns
         if single:
-            prompt = f"{SINGLE_AGENT_PROMPT}\nTotal turns available: {max_turns}. Report within that budget."
+            prompt = (
+                f"{SINGLE_AGENT_PROMPT}\nTotal turns available: {max_turns}. "
+                "This is an upper limit, not a target — finish as soon as the fix is verified."
+            )
         else:
-            prompt = f"{ORCHESTRATOR_PROMPT}\nDelegations available: {max_turns - 1}. Report on a separate turn."
+            prompt = (
+                f"{ORCHESTRATOR_PROMPT}\nDelegations available: {max_turns - 1}. "
+                "Finish as soon as the patch is verified; report on a separate turn."
+            )
         result = AgentRunResult(
             agent_name="single" if single else "orchestrator",
             model=self.config.orchestrator.model,
@@ -208,7 +203,7 @@ class Orchestrator:
             args = AssignTaskArgs.model_validate_json(call.function.arguments)
         except ValidationError as exc:
             _tool_error(result, "invalid_arguments")
-            _tool_reply(result, call, f"Invalid assign_task arguments: {exc.errors(include_input=False)[0]['msg']}")
+            _tool_reply(result, call, f"Invalid assign_task arguments: {_format_validation_error(exc)}")
             return
         report = self.assign_task(problem, args, turn=result.steps_taken)
         if report.infrastructure_error:
@@ -254,8 +249,6 @@ class SubAgent:
         assignment: TaskAssignment,
         settings: ModelSettings,
         workspace_files: list[str] | None = None,
-        *,
-        prior_progress: list[dict[str, Any]] | None = None,
     ) -> AssignmentResult:
         started = time.perf_counter()
         tool_names = tuple(_WORKER_TOOLS) if self.spec.profile == "fix" else (*_READ_TOOLS, "bash")
@@ -270,13 +263,13 @@ class SubAgent:
             payload["workspace_files"] = workspace_files[:8]
             if len(workspace_files) > 8:
                 payload["other_changed_files"] = len(workspace_files) - 8
-        if prior_progress:
-            payload["prior_progress"] = prior_progress
 
-        max_steps = self.config.subagent.max_steps
+        max_steps = self.config.subagent.max_steps_for(self.spec.profile)
         prompt = (
             f"{SUBAGENT_PROMPT}\n{self.spec.system_prompt}\n"
-            f"Tool turns available: {max_steps - 1}. The final report has a separate turn."
+            f"Tool turns available: {max_steps - 1}. "
+            "This is an upper limit, not a target — finish as soon as the assignment is fulfilled. "
+            "The final report has a separate turn."
         )
         result = AssignmentResult(
             agent_name=self.spec.name,
@@ -352,6 +345,15 @@ class SubAgent:
         return result
 
 
+def _format_validation_error(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors(include_input=False):
+        loc = ".".join(str(part) for part in err.get("loc", ()))
+        msg = err.get("msg", "invalid value")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts)
+
+
 def _execute_workspace_calls(
     result: AgentRunResult,
     calls: list[Any],
@@ -361,23 +363,19 @@ def _execute_workspace_calls(
     *,
     turns_remaining: int,
 ) -> None:
-    footer = f"\n[Tool turns remaining: {turns_remaining}]"
-    if len(calls) > 1 and (
-        len(calls) > _MAX_READ_BATCH or any(call.function.name not in _READ_TOOLS for call in calls)
-    ):
+    if turns_remaining <= 1:
+        footer = f"\n[Tool turns remaining: {turns_remaining}] Wrap up and report once your check completes."
+    else:
+        footer = f"\n[Tool turns remaining: {turns_remaining}] Finish early as soon as the goal is met."
+    if len(calls) > _MAX_TOOL_BATCH:
         _tool_error(result, "multiple_calls")
-        message = (
-            f"Only read-only tools ({', '.join(_READ_TOOLS)}) may be batched, up to {_MAX_READ_BATCH} per turn. "
-            "For search, inspection and tests in one turn, combine the commands in one bash call by itself."
-        )
+        message = f"At most {_MAX_TOOL_BATCH} tool calls may be batched in one turn."
         for call in calls:
             _tool_reply(result, call, message)
     else:
-        # Share two observation budgets across the batch, including the turn footer.
-        budget = min(len(calls), 2) * settings.obs_char_cap - len(footer)
-        max_chars = max(1, budget // len(calls))
         for call in calls:
-            _execute_workspace_call(result, call, tool_names, sandbox, settings.cmd_timeout, max_chars)
+            cap = min(settings.obs_char_cap, _TOOL_CHAR_CAPS.get(call.function.name, settings.obs_char_cap))
+            _execute_workspace_call(result, call, tool_names, sandbox, settings.cmd_timeout, cap)
     result.messages[-1]["content"] += footer
 
 
@@ -400,7 +398,7 @@ def _execute_workspace_call(
         args = arguments.model_validate_json(call.function.arguments)
     except ValidationError as exc:
         _tool_error(result, "invalid_arguments")
-        _tool_reply(result, call, f"Invalid {name} arguments: {exc.errors(include_input=False)[0]['msg']}")
+        _tool_reply(result, call, f"Invalid {name} arguments: {_format_validation_error(exc)}")
         return
 
     if isinstance(args, FindFilesArgs):
@@ -434,32 +432,38 @@ def _execute_workspace_call(
     _tool_reply(result, call, output)
 
 
-_MAX_READ_BATCH = 4
+_MAX_TOOL_BATCH = 8
 _READ_TOOLS = ("find_files", "search_code", "read_file")
+_TOOL_CHAR_CAPS = {
+    "read_file": 3000,
+    "bash": 2500,
+    "search_code": 2000,
+    "find_files": 2000,
+    "edit_file": 1500,
+}
 _FINAL_REPORT = (
     "Your action budget is exhausted. Return a short final report without tool calls. "
     "Include findings, changed files, checks actually run, and any remaining work."
 )
 
 _WORKER_TOOLS = {
-    "find_files": (FindFilesArgs, "Find repository files matching a glob. Can share a turn with other read tools."),
+    "find_files": (FindFilesArgs, "Find repository files by filename, path substring, or glob."),
     "search_code": (
         SearchCodeArgs,
-        "Search by regex in files up to 2 MiB. Returns file:line and an excerpt. "
-        "Can share a turn with other read tools.",
+        "Search by regex in files up to 2 MiB. Returns file:line and an excerpt.",
     ),
     "read_file": (
         ReadFileArgs,
-        f"Read numbered lines. Batch up to {_MAX_READ_BATCH} calls to find_files, search_code or read_file per turn.",
+        "Read up to 150 numbered lines from a repository file.",
     ),
     "edit_file": (
         EditFileArgs,
-        "Replace a unique block, or create a file when old_str is empty. Send edit_file as the only call in the turn.",
+        "Replace a unique exact block in a file, or create a file when old_str is empty.",
     ),
     "bash": (
         BashArgs,
-        "Send bash as the only call in the turn. One script can search, inspect and test. "
-        "Use && between dependent commands so a failed check stops the script.",
+        "Run a shell command in the repository root (e.g. targeted pytest or reproduction). "
+        "Use && between dependent commands so a failure stops immediately.",
     ),
 }
 TOOL_RETRY = "Your tool call could not be read. Retry one tool call with its required arguments."

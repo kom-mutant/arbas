@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import random
 import time
 import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from pprint import pprint
 from typing import Any, TypeVar
@@ -132,6 +134,9 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         self._agl_client: AgentLightningSyncClient | None = None
         self._carry_over_rollouts: list[EnqueuedRollout] = []
         self._train_dataloader_iter: Any | None = None
+        self._prefetched_batch: tuple[dict[str, Any], int] | None = None
+        self._checkpoint_dataloader_state: dict[str, Any] | None = None
+        self._checkpoint_epoch: int | None = None
 
     def _ensure_hooks(self) -> RolloutHooks | None:
         if self._hooks is not None:
@@ -286,7 +291,26 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
 
     def _next_train_batch_dict_for_rollout(self) -> dict[str, Any]:
         if not self.is_async:
-            return self._next_train_batch_dict()
+            batch_dict = self._next_train_batch_dict()
+            hooks = self._ensure_hooks()
+            if hooks is not None:
+                state_fn = getattr(self.train_dataloader, "state_dict", None)
+                self._checkpoint_dataloader_state = copy.deepcopy(state_fn()) if callable(state_fn) else None
+                self._checkpoint_epoch = self.epoch
+                next_batch = None
+                has_more_steps = not hasattr(self, "total_training_steps") or self.global_steps < self.total_training_steps
+                if has_more_steps:
+                    total_epochs = int(OmegaConf.select(self.config, "trainer.total_epochs") or 0)
+                    max_epoch = total_epochs if total_epochs > 0 else None
+                    peeked = self._pull_next_train_batch(self.epoch, max_epoch=max_epoch)
+                    if peeked is not None:
+                        self._prefetched_batch = peeked
+                        next_batch = peeked[0]
+                hooks.on_step_batches(batch_dict, next_batch)
+            else:
+                self._checkpoint_dataloader_state = None
+                self._checkpoint_epoch = None
+            return batch_dict
 
         async_cfg = self.config.agentlightning.async_rollout
         async_train_batch_size = async_cfg.async_train_batch_size
@@ -294,16 +318,29 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         n_new = int(async_train_batch_size) - n_carry_over
         return self._next_train_batch_dict_with_size(n_new)
 
-    def _next_train_batch_dict(self) -> dict[str, Any]:
-        while True:
+    def _pull_next_train_batch(
+        self, epoch: int, *, max_epoch: int | None = None
+    ) -> tuple[dict[str, Any], int] | None:
+        while max_epoch is None or epoch <= max_epoch:
             if self._train_dataloader_iter is None:
                 self._train_dataloader_iter = iter(self.train_dataloader)
 
             for batch_dict in self._train_dataloader_iter:
-                return batch_dict
+                return batch_dict, epoch
 
-            self.epoch += 1
+            epoch += 1
             self._train_dataloader_iter = None
+        return None
+
+    def _next_train_batch_dict(self) -> dict[str, Any]:
+        if self._prefetched_batch is not None:
+            batch_dict, self.epoch = self._prefetched_batch
+            self._prefetched_batch = None
+            return batch_dict
+        result = self._pull_next_train_batch(self.epoch)
+        assert result is not None
+        batch_dict, self.epoch = result
+        return batch_dict
 
     def _next_train_batch_dict_with_size(self, size: int) -> dict[str, Any]:
         if size <= 0:
@@ -715,11 +752,30 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
         # Return the batch so fit() can compute throughput after the step timer closes.
 
+    @contextmanager
+    def _saved_dataloader_state(self):
+        if self._checkpoint_dataloader_state is None or not hasattr(self, "train_dataloader"):
+            yield
+            return
+        saved_state = self._checkpoint_dataloader_state
+        loader = self.train_dataloader
+        had_own = "state_dict" in getattr(loader, "__dict__", {})
+        original_state_dict = loader.__dict__.get("state_dict")
+        loader.state_dict = lambda: copy.deepcopy(saved_state)
+        try:
+            yield
+        finally:
+            if had_own:
+                loader.__dict__["state_dict"] = original_state_dict
+            else:
+                loader.__dict__.pop("state_dict", None)
+
     def _save_checkpoint(self) -> None:
         keep = int(self.config.agentlightning.get("checkpoint_retention", 0))
         parent_save = super()._save_checkpoint
         if not keep:
-            parent_save()
+            with self._saved_dataloader_state():
+                parent_save()
             return
         trainer = self.config.trainer
         root = Path(trainer.default_local_dir)
@@ -728,15 +784,17 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         def write_trainer(staging: Path) -> None:
             trainer.default_local_dir = str(staging)
             try:
-                parent_save()
+                with self._saved_dataloader_state():
+                    parent_save()
             finally:
                 trainer.default_local_dir = original_dir
 
         oracle_path = self.config.agentlightning.get("oracle_state_path")
+        saved_epoch = self.epoch if self._checkpoint_epoch is None else self._checkpoint_epoch
         published = publish_checkpoint(
             root,
             self.global_steps,
-            self.epoch,
+            saved_epoch,
             write_trainer,
             Path(oracle_path) if oracle_path else None,
             keep=keep,
@@ -746,6 +804,9 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         prune_rollout_traces(root.parent / "rollouts", int(trace_limit * 1024**3))
 
     def _load_checkpoint(self):
+        self._prefetched_batch = None
+        self._checkpoint_dataloader_state = None
+        self._checkpoint_epoch = None
         if not self.config.agentlightning.get("checkpoint_retention"):
             return super()._load_checkpoint()
         root = Path(self.config.trainer.default_local_dir)
@@ -779,12 +840,17 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             self._fit_loop(logger)
             exit_code = 0
         finally:
+            if self._hooks is not None:
+                self._hooks.on_shutdown()
             logger.finish(exit_code=exit_code)
 
     def _fit_loop(self, logger: Tracking) -> None:
         self.global_steps = 0
         self.epoch = 0
         self._train_dataloader_iter = None
+        self._prefetched_batch = None
+        self._checkpoint_dataloader_state = None
+        self._checkpoint_epoch = None
         self._carry_over_rollouts = []
         self._load_checkpoint()
         # Push loaded weights before the first rollout or validation.

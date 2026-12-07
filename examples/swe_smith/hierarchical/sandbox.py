@@ -415,15 +415,28 @@ class ContainerSandbox:
         files = self._git("-c", "core.fileMode=false", "diff", "--name-status", "HEAD", tree, baseline=True, timeout=60)
         return tree, files.decode(errors="replace").splitlines()
 
+    def diff_stat(self, before_tree: str, after_tree: str, *stat_options: str) -> str:
+        return (
+            self._git(
+                "-c",
+                "core.fileMode=false",
+                "diff",
+                "--stat",
+                *stat_options,
+                before_tree,
+                after_tree,
+                baseline=True,
+                timeout=60,
+            )
+            .decode(errors="replace")
+            .strip()
+        )
+
     def diff_trees(self, before_tree: str, after_tree: str) -> tuple[str, str]:
         """Return ``(diff_stat, unified_diff)`` between two worktree snapshots."""
         if before_tree == after_tree:
             return "", ""
-        stat = (
-            self._git("-c", "core.fileMode=false", "diff", "--stat", before_tree, after_tree, baseline=True, timeout=60)
-            .decode(errors="replace")
-            .strip()
-        )
+        stat = self.diff_stat(before_tree, after_tree)
         patch = self._git(
             "-c", "core.fileMode=false", "diff", before_tree, after_tree, baseline=True, timeout=60
         ).decode(errors="replace")

@@ -65,6 +65,11 @@ class Orchestrator:
         assignment = TaskAssignment(agent_name=agent_name, prompt=args.prompt, context=args.context)
         try:
             before, self._workspace_files = self.sandbox.snapshot_tree()
+            workspace_diff_stat = (
+                self.sandbox.diff_stat("HEAD", before, "--stat-width=100", "--stat-count=3")
+                if self._workspace_files
+                else ""
+            )
         except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
             result = AssignmentResult(
                 agent_name=agent_name,
@@ -95,6 +100,7 @@ class Orchestrator:
             assignment,
             settings,
             workspace_files=self._workspace_files,
+            workspace_diff_stat=workspace_diff_stat,
         )
         try:
             after, files = self.sandbox.snapshot_tree()
@@ -336,6 +342,8 @@ class SubAgent:
         assignment: TaskAssignment,
         settings: ModelSettings,
         workspace_files: list[str] | None = None,
+        *,
+        workspace_diff_stat: str = "",
     ) -> AssignmentResult:
         started = time.perf_counter()
         tool_names = tuple(_WORKER_TOOLS) if self.spec.profile == "fix" else (*_READ_TOOLS, "bash")
@@ -350,6 +358,8 @@ class SubAgent:
             payload["workspace_files"] = workspace_files[:8]
             if len(workspace_files) > 8:
                 payload["other_changed_files"] = len(workspace_files) - 8
+        if workspace_diff_stat:
+            payload["workspace_diff_stat"] = workspace_diff_stat
 
         max_steps = self.config.subagent.max_steps_for(self.spec.profile)
         prompt = (

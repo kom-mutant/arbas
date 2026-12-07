@@ -60,7 +60,7 @@ agents:
     reasoning: {enabled: false}
 
   sandbox:
-    max_workers: 16
+    max_workers: 32
     cpus: 1.0
     memory: 6g
     cmd_timeout: 120

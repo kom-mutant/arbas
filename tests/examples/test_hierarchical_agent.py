@@ -1608,7 +1608,10 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     first_worker_payload = json.loads(worker.requests[0]["messages"][1]["content"])
     second_worker_payload = json.loads(worker.requests[3]["messages"][1]["content"])
     assert first_worker_payload["workspace_files"] == []
+    assert "workspace_diff_stat" not in first_worker_payload
     assert second_worker_payload["workspace_files"] == ["M\tcalc.py"]
+    assert "calc.py" in second_worker_payload["workspace_diff_stat"]
+    assert "1 insertion(+), 1 deletion(-)" in second_worker_payload["workspace_diff_stat"]
     assert "prior_progress" not in second_worker_payload
     assert "current_patch" not in second_worker_payload
 

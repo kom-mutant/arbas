@@ -165,7 +165,7 @@ sbatch --qos=brainlab-short --time=04:00:00 --job-name=single-full examples/swe_
   --data-dir "$data_dir" --config examples/swe_smith/training.yaml --agent-mode single
 ```
 
-В полном hierarchical-профиле работают 16 воркеров с DeepSeek через VPS.
+В полном hierarchical-профиле работают до 32 воркеров с DeepSeek через VPS.
 `max_train_instances: null` загружает весь train split из проверенного manifest.
 Профиль `experiment-deepseek` использует набор запуска 11705 с исключениями
 из `sources.json`. При 1 899 задачах veRL формирует 237 полных батчей по 8
@@ -201,7 +201,7 @@ sbatch --qos=brainlab-short --time=04:00:00 --job-name=single-full examples/swe_
   cgroup Slurm. Действие флагов Docker `--memory`, `--cpus` и `--pids-limit`
   в этой схеме не гарантируется. `train.sbatch` задаёт по одному потоку для
   OpenMP и BLAS и отключает параллелизм токенизаторов.
-- Полный профиль запускает до 16 воркеров. Песочница запрашивает 1 CPU
+- Полный профиль запускает до 32 воркеров. Песочница запрашивает 1 CPU
   и 6 GiB RAM. После снятия патча рабочий контейнер закрывается, затем evaluator
   применяет этот патч в свежем контейнере с Python и зависимостями из образа.
   `AGL_MAX_LOCAL_JOBS` переопределяет число воркеров.

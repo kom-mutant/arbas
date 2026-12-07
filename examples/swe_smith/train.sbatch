@@ -26,6 +26,7 @@ export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
+export GOMAXPROCS=2
 state_dir=$(mktemp -d "${SLURM_JOB_SCRATCH:-${TMPDIR:-/tmp}}/arbas-${SLURM_JOB_ID}.XXXXXXXX")
 export ARBAS_STOP_FILE="$state_dir/stop-after-step"
 if [[ -z "${CUDA_HOME:-}" ]] && command -v nvcc >/dev/null; then

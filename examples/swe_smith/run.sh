@@ -8,5 +8,6 @@ if [ -x "$PWD/.venv/bin/python" ]; then
   export PATH="$PWD/.venv/bin:$PATH"
 fi
 
+export GOMAXPROCS="${GOMAXPROCS:-2}"
 umask 077
 exec python -u -m examples.swe_smith.launch "$@"

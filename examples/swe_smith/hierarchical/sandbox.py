@@ -527,6 +527,7 @@ class ContainerSandbox:
         *,
         f2p_only: bool = True,
         baseline_collects: Callable[[], bool] | None = None,
+        patch_applied: bool = False,
     ) -> Evaluation:
         fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
         if not fail_to_pass:
@@ -539,7 +540,14 @@ class ContainerSandbox:
             # A conftest import failure can stop pytest before any collection hook runs.
             collection_regression = baseline_collects()
         result = _grade(
-            report, rc, fail_to_pass, pass_to_pass, timeout, f2p_only, collection_regression=collection_regression
+            report,
+            rc,
+            fail_to_pass,
+            pass_to_pass,
+            timeout,
+            f2p_only,
+            collection_regression=collection_regression,
+            patch_applied=patch_applied,
         )
         if result.infrastructure_error:
             log.error("Evaluator: python=%s exit=%d pytest tail=%s", self.python, rc, output[-2000:])
@@ -569,6 +577,7 @@ class ContainerSandbox:
         ]  # fmt: skip
         if collect_only:
             command.append("--collect-only")
+        started = time.monotonic()
         try:
             proc = self._exec(
                 [*self.shell, self._shell_prefix + shlex.join(command)],
@@ -585,7 +594,13 @@ class ContainerSandbox:
             with suppress(json.JSONDecodeError):
                 report = json.loads(encoded.partition("\n")[0])
         pytest_output = (output if report is not None else stdout) + proc.stderr.decode(errors="replace")
-        return proc.returncode, report, pytest_output
+        # GNU `timeout --kill-after` exits 137 when pytest ignores SIGTERM; distinguish that from earlier OOM kills.
+        rc = (
+            _EXIT_TIMEOUT
+            if proc.returncode == _EXIT_SIGKILL and time.monotonic() - started >= timeout
+            else proc.returncode
+        )
+        return rc, report, pytest_output
 
 
 # Passed via `python -I -B -c` because stock SWE-smith containers have no bind mounts or custom packages:
@@ -732,9 +747,10 @@ def _grade(
     f2p_only: bool,
     *,
     collection_regression: bool,
+    patch_applied: bool = False,
 ) -> Evaluation:
     if rc == _EXIT_TIMEOUT:
-        return Evaluation(False, f"EVAL TIMEOUT after {timeout}s", True, True)
+        return Evaluation(False, f"EVAL TIMEOUT after {timeout}s", True, infrastructure_error=not patch_applied)
     if report is None:
         return Evaluation(False, f"pytest did not return test results (exit {rc})", False, True)
     if report.get("interrupted"):

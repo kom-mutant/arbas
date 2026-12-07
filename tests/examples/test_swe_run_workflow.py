@@ -883,6 +883,7 @@ def test_sbatch_usr1_requeues_only_after_checkpointed_training_exit(
         'test "$OPENBLAS_NUM_THREADS" = 1\n'
         'test "$MKL_NUM_THREADS" = 1\n'
         'test "$TOKENIZERS_PARALLELISM" = false\n'
+        'test "$GOMAXPROCS" = 2\n'
         'touch "$MOCK_READY"\n'
         'while test ! -e "$ARBAS_STOP_FILE"; do sleep 0.02; done\n'
         'if test "$MOCK_CHECKPOINTED" = 1; then printf "checkpointed\\n" > "$ARBAS_STOP_FILE"; fi\n'
@@ -907,6 +908,7 @@ def test_sbatch_usr1_requeues_only_after_checkpointed_training_exit(
         "OPENBLAS_NUM_THREADS": "8",
         "MKL_NUM_THREADS": "8",
         "TOKENIZERS_PARALLELISM": "true",
+        "GOMAXPROCS": "64",
     }
     with subprocess.Popen(
         ["bash", str(CONFIG.parent / "train.sbatch"), str(tmp_path / "run"), "--agent-mode", "single"],

@@ -163,6 +163,7 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
                 config.sandbox.eval_timeout,
                 f2p_only=f2p_only,
                 baseline_collects=baseline_collects if sandbox is None and outcome.patch else None,
+                patch_applied=bool(outcome.patch),
             )
         outcome.timings_s["evaluation"] = time.perf_counter() - eval_started
         if outcome.evaluation.infrastructure_error:

@@ -70,7 +70,9 @@ class ImageResult:
 
 
 def _docker_env() -> dict[str, str]:
-    return {key: value for key, value in os.environ.items() if key != "AGL_KEY" and not key.endswith("_API_KEY")}
+    env = {key: value for key, value in os.environ.items() if key != "AGL_KEY" and not key.endswith("_API_KEY")}
+    env.setdefault("GOMAXPROCS", "2")
+    return env
 
 
 def image_exists(image: str) -> bool:
@@ -300,7 +302,7 @@ def _batch_images(batch: dict[str, Any] | None) -> list[str]:
 class ImagePrefetchHook(RolloutHooks):
     """Background per-step Docker image prefetcher for SWE-smith rollouts."""
 
-    def __init__(self, *, cache_gib: int | None = None, current_workers: int = 4, next_workers: int = 2) -> None:
+    def __init__(self, *, cache_gib: int | None = None, current_workers: int = 4, next_workers: int = 1) -> None:
         resolved_gib = int(os.environ.get("ARBAS_IMAGE_CACHE_GIB") or 0) if cache_gib is None else cache_gib
         self.cache_bytes = max(0, resolved_gib) * 1024**3
         self.current_workers = max(1, current_workers)

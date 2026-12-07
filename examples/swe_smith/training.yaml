@@ -60,17 +60,17 @@ agents:
     reasoning: {enabled: false}
 
   sandbox:
-    max_workers: 32
+    max_workers: 16
     cpus: 1.0
     memory: 6g
     cmd_timeout: 120
-    eval_timeout: 600
+    eval_timeout: 240
     api_timeout: 120
     gateway_wait_s: 600
     obs_char_cap: 3000
     f2p_only: true
     compress_traces: true
-    image_cache_gib: 120
+    image_cache_gib: 60
 
   reward:
     token_ref: 120000

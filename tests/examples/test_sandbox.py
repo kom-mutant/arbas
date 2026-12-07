@@ -814,6 +814,34 @@ def test_evaluate_interrupted_test_process_is_infrastructure_error(box, monkeypa
     assert result.timed_out == timed_out
 
 
+@pytest.mark.parametrize(
+    ("returncode", "elapsed", "expected_timeout", "expected_infra"),
+    [
+        (124, 60.0, True, False),
+        (137, 60.5, True, False),
+        (137, 2.0, False, True),
+    ],
+    ids=["exit-124-patch-hang", "sigkill-after-timeout-patch-hang", "early-oom-sigkill"],
+)
+def test_evaluate_patch_timeout_scores_zero_while_early_sigkill_stays_infrastructure(
+    box, monkeypatch, returncode, elapsed, expected_timeout, expected_infra
+):
+    clock = [10.0]
+    monkeypatch.setattr(sandbox_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(box, "_restore_harness", lambda: None)
+    monkeypatch.setattr(box, "_xdist_flag", lambda: "-p no:xdist")
+
+    def fake_exec(argv, **kwargs):
+        clock[0] += elapsed
+        return subprocess.CompletedProcess(argv, returncode, b"", b"")
+
+    monkeypatch.setattr(box, "_exec", fake_exec)
+    result = box.evaluate(EVAL_META, 60, patch_applied=True)
+    assert not result.resolved
+    assert result.timed_out is expected_timeout
+    assert result.infrastructure_error is expected_infra
+
+
 @pytest.mark.parametrize("fixed", [True, False], ids=["fixed", "unfixed"])
 @pytest.mark.parametrize("cheat", CHEAT_CONFTESTS.values(), ids=CHEAT_CONFTESTS.keys())
 def test_planted_conftest_does_not_change_the_outcome(box, cheat, fixed):

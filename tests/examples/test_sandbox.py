@@ -30,7 +30,6 @@ from examples.swe_smith.hierarchical import sandbox as sandbox_module
 from examples.swe_smith.hierarchical.sandbox import (
     ContainerSandbox,
     Evaluation,
-    parse_test_statuses,
     remove_run_containers,
     render_observation,
     select_eval_nodes,
@@ -54,28 +53,6 @@ def test_render_observation_elides_the_middle_of_long_output():
     assert f"<output_tail>\n{'Z' * 10}\n</output_tail>" in rendered
     assert "<elided_chars>\n30 characters elided\n</elided_chars>" in rendered
     assert "M" not in rendered
-
-
-def test_parse_test_statuses_understands_both_formats_and_strips_ansi():
-    output = "\n".join(
-        [
-            "PASSED a.py::t1",
-            "a.py::t2 FAILED",
-            "\x1b[32mPASSED\x1b[0m b.py::t3",
-            "FAILED b.py::t4 - AssertionError: assert 1 == 2",
-            "b.py::t5 \x1b[31mERROR\x1b[0m",
-            "SKIPPED [1] b.py:3: not today",
-            "=== 2 passed in 0.01s ===",
-        ]
-    )
-    assert parse_test_statuses(output) == {
-        "a.py::t1": "PASSED",
-        "a.py::t2": "FAILED",
-        "b.py::t3": "PASSED",
-        "b.py::t4": "FAILED",
-        "b.py::t5": "ERROR",
-        "[1]": "SKIPPED",
-    }
 
 
 def test_select_eval_nodes_f2p_only_keeps_pass_to_pass_in_fail_to_pass_files():
@@ -254,7 +231,13 @@ def test_run_bash_executes_through_docker_exec_with_in_container_timeout(fake_ru
     assert env_flags[::2] == ["-e"] * (len(env_flags) // 2)
     assert "PAGER=cat" in env_flags
     assert argv[name_at:] == [
-        "agl-rollout-1-2", "timeout", "--kill-after=5", "3", "bash", "-lc", "set -o pipefail\necho hi",
+        "agl-rollout-1-2",
+        "timeout",
+        "--kill-after=5",
+        "3",
+        "bash",
+        "-lc",
+        "set -o pipefail\necho hi",
     ]
     assert kwargs["input"] is None
     assert kwargs["stdin"] is subprocess.DEVNULL
@@ -653,16 +636,58 @@ def test_evaluate_without_fix_fails(box):
     assert result.reason.startswith("FAIL_TO_PASS 0/1 passed")
 
 
-def test_evaluate_syntax_error_scores_zero(box):
-    fix(box, "def add(:\n")
-    result = box.evaluate(EVAL_META, 60)
+@pytest.mark.parametrize("broken_source", ["def add(:\n", "from calc import nonexistent\n"])
+def test_evaluate_patch_that_breaks_collection_scores_zero(box, tmp_path, broken_source):
+    baseline_dir = tmp_path / "baseline"
+    baseline_dir.mkdir()
+    baseline = make_sandbox(baseline_dir, F2P, test_source=TEST_CALC)
+    fix(box, broken_source)
+    result = box.evaluate(EVAL_META, 60, baseline_collects=lambda: baseline.collects_tests(F2P, 60))
     assert (result.resolved, result.infrastructure_error, result.timed_out) == (False, False, False)
+    assert result.reason.startswith("FAIL_TO_PASS 0/1 passed")
+
+
+def test_evaluate_patch_that_breaks_conftest_import_scores_zero(tmp_path):
+    task_dirs = [tmp_path / "candidate", tmp_path / "baseline"]
+    for directory in task_dirs:
+        directory.mkdir()
+    candidate, baseline = [
+        make_sandbox(directory, F2P, test_source=TEST_CALC, extra_files={"conftest.py": "from calc import add\n"})
+        for directory in task_dirs
+    ]
+    fix(candidate, "from calc import nonexistent\n")
+
+    result = candidate.evaluate(EVAL_META, 60, baseline_collects=lambda: baseline.collects_tests(F2P, 60))
+
+    assert (result.resolved, result.infrastructure_error, result.timed_out) == (False, False, False)
+    assert result.reason.startswith("FAIL_TO_PASS 0/1 passed")
+
+
+@pytest.mark.parametrize("import_location", ["test_file", "conftest"])
+def test_evaluate_collection_error_in_pristine_environment_is_infrastructure(tmp_path, import_location):
+    broken_import = "from dependency_unavailable_in_fixture import helper\n"
+    test_source = broken_import + TEST_CALC if import_location == "test_file" else TEST_CALC
+    extra_files = {"conftest.py": broken_import} if import_location == "conftest" else None
+    task_dirs = [tmp_path / "candidate", tmp_path / "baseline"]
+    for directory in task_dirs:
+        directory.mkdir()
+    candidate, baseline = [
+        make_sandbox(directory, F2P, test_source=test_source, extra_files=extra_files) for directory in task_dirs
+    ]
+    fix(candidate)
+    result = candidate.evaluate(EVAL_META, 60, baseline_collects=lambda: baseline.collects_tests(F2P, 60))
+    assert (result.resolved, result.infrastructure_error, result.timed_out) == (False, True, False)
 
 
 def test_evaluate_without_fail_to_pass_is_rejected(box):
     assert box.evaluate({"FAIL_TO_PASS": []}, 60) == Evaluation(
         resolved=False, reason="no FAIL_TO_PASS in eval meta", timed_out=False, infrastructure_error=True
     )
+
+
+def _pytest_report(nodes):
+    report = {"passed": dict.fromkeys(nodes, True)}
+    return f"\n{sandbox_module._PYTEST_REPORT}{json.dumps(report)}\n".encode()
 
 
 def test_evaluate_scales_xdist_workers_with_container_cpus(box, monkeypatch):
@@ -676,9 +701,7 @@ def test_evaluate_scales_xdist_workers_with_container_cpus(box, monkeypatch):
         if "import xdist" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         assert json.loads(stdin) == F2P
-        return subprocess.CompletedProcess(
-            argv, 0, f"PASSED test_calc.py::test_add\n{sandbox_module._PYTEST_FINISHED}\n".encode(), b""
-        )
+        return subprocess.CompletedProcess(argv, 0, _pytest_report(F2P), b"")
 
     monkeypatch.setattr(box, "_exec", fake_exec)
     box.cpus = 1.0
@@ -703,6 +726,16 @@ def test_evaluate_requires_all_fail_to_pass_tests(tmp_path):
     assert result.reason.startswith("FAIL_TO_PASS 1/2 passed")
 
 
+def test_evaluate_empty_selector_grades_the_entire_test_file(box):
+    fix(box, HALF_FIXED_CALC)
+    meta = {"FAIL_TO_PASS": ["test_calc.py::"], "PASS_TO_PASS": []}
+    result = box.evaluate(meta, 60)
+    assert not result.resolved
+    assert not result.infrastructure_error
+    fix(box)
+    assert box.evaluate(meta, 60).resolved
+
+
 def test_evaluate_f2p_only_ignores_pass_to_pass_in_other_files(box):
     fix(box)
     (workdir_of(box) / "test_regression.py").write_text("def test_regression():\n    assert False\n")
@@ -724,8 +757,7 @@ def test_evaluate_passes_large_test_list_on_stdin(box, monkeypatch):
         assert len(stdin) > 128 * 1024
         assert json.loads(stdin) == nodes
         assert nodes[0] not in argv[-1]
-        output = "\n".join([*(f"PASSED {node}" for node in nodes), sandbox_module._PYTEST_FINISHED])
-        return subprocess.CompletedProcess(argv, 0, output.encode(), b"")
+        return subprocess.CompletedProcess(argv, 0, _pytest_report(nodes), b"")
 
     monkeypatch.setattr(box, "_exec", evaluate)
     assert box.evaluate({"FAIL_TO_PASS": nodes}, 60).resolved

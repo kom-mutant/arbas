@@ -16,6 +16,7 @@ from agentlightning.verl.agl_rollout_manager import (
     _aligned_image_urls,
     _extract_image_urls_from_messages,
 )
+from agentlightning.verl.episode_metrics import summarize_episodes
 
 
 class _Manager(AglRolloutManagerBase):
@@ -272,7 +273,8 @@ def test_aligned_image_urls_text_only_rollout_returns_none_without_warning(
     assert capsys.readouterr().out == ""
 
 
-def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("failed_setup", [False, True])
+def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypatch, capsys, failed_setup) -> None:
     monkeypatch.setattr(agl_rollout_manager.time, "sleep", lambda _s: None)
 
     def state_rollout(rid: str, state: RolloutState) -> Rollout:
@@ -287,7 +289,7 @@ def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypat
         def __init__(self) -> None:
             self._poll_interval_seconds = 0.0
             self._hooks = None
-            self._max_rollout_retries = 0
+            self._max_rollout_retries = int(failed_setup)
             self.pages = iter([[], [], [], [{"rollout_id": "r1"}]])
 
         def _terminal_page(self, after):
@@ -298,10 +300,12 @@ def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypat
             return [EnqueuedRollout(data_id="d1", rollout_id="r1", step=0, sample_idx_in_step=0, enqueue_time=0.0)]
 
         def _get_rollout(self, rollout_id):
-            return state_rollout(rollout_id, RolloutState.SUCCEEDED)
+            return state_rollout(rollout_id, RolloutState.FAILED if failed_setup else RolloutState.SUCCEEDED)
 
         def _fetch_rollout_events(self, rollout_id):
-            return [], []
+            if failed_setup:
+                return [_event("episode_metrics", {"task_setup_failures": 1})], []
+            return [_event("reward", {"value": 0.0, "resolved": False})], [_event("reward", {"value": 0.0})]
 
         def _delete_rollout(self, rollout_id):
             pass
@@ -309,8 +313,9 @@ def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypat
     _SyncStub().enqueue_and_wait_until_completed({"x": [1]}, is_train=True)
     sync_lines = [line for line in capsys.readouterr().out.splitlines() if "AglRolloutManager:" in line]
     assert sync_lines == [
-        "AglRolloutManager: completed=0/1 succeeded=0 failed=0",
-        "AglRolloutManager: completed=1/1 succeeded=1 failed=0",
+        "AglRolloutManager: completed=0/1 succeeded=0 failed=0 solved=0/0 retries=0",
+        f"AglRolloutManager: completed=1/1 succeeded={int(not failed_setup)} failed={int(failed_setup)} "
+        f"solved=0/{int(not failed_setup)} retries=0",
     ]
 
     class _AsyncStub(AglAsyncRolloutManager):
@@ -342,3 +347,45 @@ def test_sync_and_async_rollout_managers_print_progress_only_on_change(monkeypat
         "AglAsyncRolloutManager: completed_groups=0/1 finished_rollouts=0/1 succeeded=0 failed=0",
         "AglAsyncRolloutManager: completed_groups=1/1 finished_rollouts=1/1 succeeded=1 failed=0",
     ]
+
+
+def test_batch_metrics_use_binary_results_and_include_retry_spend() -> None:
+    def completed(task, *, reward, resolved, f2p_passed):
+        manager = _ManagerWithViews(
+            [
+                _event(
+                    "reward",
+                    {
+                        "value": reward,
+                        "resolved": resolved,
+                        "test_counts": {"f2p_passed": f2p_passed, "f2p_total": 2},
+                    },
+                ),
+                _event("episode_metrics", {"episodes": 1, "usage/subagent/prompt_tokens": 8}),
+            ],
+            [_event("reward", {"value": reward})],
+        )
+        enqueued = EnqueuedRollout(data_id=task, rollout_id="rollout-1", step=1, sample_idx_in_step=0, enqueue_time=0)
+        return manager._build_completed_rollout(enqueued, _rollout())
+
+    solved = completed("a", reward=0.7, resolved=True, f2p_passed=2)
+    partial = completed("a", reward=0.1, resolved=False, f2p_passed=1)
+    invalid = completed("b", reward=1.0, resolved=True, f2p_passed=2)
+    invalid.rollout_state = RolloutState.FAILED
+    partial.episode_metrics["episodes"] += 1
+    partial.retries = 1
+    partial.episode_metrics["usage/subagent/prompt_tokens"] += 12
+    rollouts = [solved, partial, invalid]
+    totals = {key: sum(row.episode_metrics[key] for row in rollouts) for key in solved.episode_metrics}
+
+    metrics = summarize_episodes(rollouts, totals)
+    assert metrics["quality/rollout_solve_rate"] == 0.5
+    assert metrics["quality/task_solve_rate"] == 0.5
+    assert metrics["quality/rollouts_without_evaluation"] == 1
+    assert metrics["quality/tasks_without_evaluation"] == 1
+    assert metrics["quality/retry_attempts"] == 1
+    assert metrics["quality/mean_f2p_pass_fraction"] == 0.75
+    assert metrics["efficiency/subagent/prompt_tokens_per_step"] == 36
+    assert metrics["efficiency/subagent/prompt_tokens_per_rollout"] == 12
+    assert metrics["efficiency/attempt_telemetry_coverage"] == 1.0
+    assert "efficiency/subagent/actual_usd_per_step" not in metrics

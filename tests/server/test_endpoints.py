@@ -367,7 +367,10 @@ def test_proxy_completion_endpoint(client: TestClient, auth_headers: dict[str, s
 
 
 @pytest.mark.parametrize("emitted_end", [True, False])
-def test_proxy_chat_continuation_preserves_tokens_and_logprobs(client, auth_headers, monkeypatch, emitted_end):
+@pytest.mark.parametrize("overflows", [False, True])
+def test_proxy_chat_continuation_preserves_tokens_and_logprobs(
+    client, auth_headers, monkeypatch, emitted_end, overflows
+):
     prefix = [1, 271, 2665] + ([7] if emitted_end else [])
     prompt = [1, 271, 2665, 7, 8, 9]
     choice = {"index": 0, "finish_reason": "stop", "token_ids": [13, 87020]}
@@ -389,6 +392,7 @@ def test_proxy_chat_continuation_preserves_tokens_and_logprobs(client, auth_head
             assert body["logprobs"] is True
             assert body["parallel_tool_calls"] is True
             assert "prompt_prefix_token_ids" not in body
+            assert "continuation_token_limit" not in body
             return httpx.Response(200, json=rendered)
         if url == "http://model.test/inference/v1/generate":
             assert body == {**rendered, "token_ids": prompt}
@@ -415,9 +419,17 @@ def test_proxy_chat_continuation_preserves_tokens_and_logprobs(client, auth_head
             "messages": observations,
             "parallel_tool_calls": True,
             "prompt_prefix_token_ids": prefix,
+            "max_tokens": 2,
+            "continuation_token_limit": len(prompt) + (1 if overflows else 2),
         },
         headers=auth_headers,
     )
+    if overflows:
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "continuation_context_limit"
+        assert path_calls == ["http://model.test/v1/chat/completions/render"]
+        assert not client.get(f"/api/rollouts/{rollout_id}/events", headers=auth_headers).json()
+        return
     assert response.status_code == 200
     assert response.json()["prompt_token_ids"] == prompt
     assert response.json()["choices"][0]["message"]["tool_calls"] == tool_calls

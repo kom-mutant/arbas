@@ -10,7 +10,7 @@ import httpx
 import numpy as np
 import pytest
 from omegaconf import OmegaConf
-from openai import APIError, OpenAI, RateLimitError
+from openai import APIError, OpenAI, RateLimitError, UnprocessableEntityError
 from openai.types.chat import ChatCompletion
 from pydantic import ValidationError
 
@@ -124,7 +124,9 @@ def config():
 def sandbox(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    return LocalTestSandbox(repo)
+    box = LocalTestSandbox(repo)
+    box._init_baseline()
+    return box
 
 
 @pytest.fixture
@@ -264,6 +266,7 @@ def test_invalid_tools_and_arguments_are_feedback_not_execution(config, sandbox)
             reply(tool="assign_task", arguments={"profile": "unknown", "prompt": "Fix"}),
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": ""}),
             reply("Cannot delegate"),
+            reply("Cannot delegate"),
         ]
     )
     result = Orchestrator(config, client, Client([]), sandbox).run("Issue")
@@ -276,7 +279,7 @@ def test_invalid_tools_and_arguments_are_feedback_not_execution(config, sandbox)
     assert result.orchestrator.tool_errors == {"unknown_tool": 2, "invalid_arguments": 2}
 
 
-def test_orchestrator_retries_tool_call_returned_as_text(config, sandbox):
+def test_orchestrator_recovers_from_tool_call_returned_as_text(config, sandbox):
     root = Client(
         [
             reply('<think>Delegate</think>\n<tool_call>\n{"name": "assign_task",'),
@@ -288,10 +291,11 @@ def test_orchestrator_retries_tool_call_returned_as_text(config, sandbox):
 
     result = Orchestrator(config, root, worker, sandbox).run("Issue")
 
-    assert "Retry one tool call" in root.requests[1]["messages"][-1]["content"]
-    assert [assignment.agent_name for assignment in result.assignments] == ["research_1"]
+    assert len(root.requests) == 3
+    assert "tool call in plain text" in root.requests[1]["messages"][-1]["content"]
+    assert len(result.assignments) == 1
     assert len(worker.requests) == 1
-    assert result.orchestrator.summary == "Done"
+    assert result.orchestrator.status == "completed"
     assert result.orchestrator.tool_errors == {"unrecognized_call": 1}
 
 
@@ -323,13 +327,31 @@ def test_orchestrator_preserves_tokens_after_successful_and_rejected_calls(confi
     assert result.orchestrator.summary == "Done"
 
 
-def test_worker_retries_unparsed_tool_call(config, sandbox):
-    client = Client([reply("Attempting Bash", finish="tool_calls"), reply("Done")])
+@pytest.mark.parametrize("first", ["", "Attempting Bash"])
+def test_worker_recovers_from_one_format_error(config, sandbox, first):
+    invalid = reply(first, finish="tool_calls" if first else "stop")
+    client = Client([invalid, reply("Done")])
     worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
     result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
 
-    assert "Retry one tool call" in client.requests[1]["messages"][-1]["content"]
+    assert len(client.requests) == result.steps_taken == 2
+    assert "nonempty final report" in client.requests[1]["messages"][-1]["content"]
+    assert result.status == "completed"
     assert result.summary == "Done"
+    assert result.observations == []
+    assert result.tool_errors == {("unrecognized_call" if first else "empty_response"): 1}
+
+
+def test_worker_stops_after_a_second_format_error(config, sandbox):
+    config.subagent.max_steps = 4
+    client = Client([reply(""), reply("Attempting Bash", finish="tool_calls"), reply("Unused")])
+    worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
+    result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
+
+    assert len(client.requests) == result.steps_taken == 2
+    assert result.status == "failed"
+    assert result.error == "Tool call was returned as unparsed text"
+    assert result.tool_errors == {"empty_response": 1, "unrecognized_call": 1}
 
 
 @pytest.mark.parametrize(
@@ -410,6 +432,7 @@ def test_router_programming_error_is_not_hidden(config, sandbox):
 
 
 def test_gateway_pause_waits_without_consuming_a_step(config, sandbox):
+    config.agent_mode = "single"
     request = httpx.Request("POST", "https://gateway.invalid")
     paused = RateLimitError(
         "rate limited",
@@ -571,8 +594,13 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
         assert any(
             message.get("reasoning_details") == reasoning_details for message in json.loads(request.content)["messages"]
         )
-    expected_reward = 1.0 - 0.2 * 480 / 120_480 if fixes_bug else 0.0
+    expected_reward = 1.0 - 0.35 * 480 / 120_480 if fixes_bug else 0.0
     assert saved["raw_reward"] == int(fixes_bug)
+    counts = {"f2p_passed": int(fixes_bug), "f2p_total": 1, "p2p_passed": 0, "p2p_total": 0}
+    assert saved["test_counts"] == counts
+    reward_event = next(call.args[1] for call in send.call_args_list if call.args[0] == "reward")
+    assert reward_event["test_counts"] == counts
+    assert reward_event["resolved"] is fixes_bug
     assert saved["reward"] == pytest.approx(expected_reward)
     assert saved["reward_computed"] is True
     assert saved["reward_published"] is True
@@ -586,7 +614,9 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
     assert "test_calc.py" not in saved["patch"]
     assert (Path(sandbox.root) / "test_calc.py").is_file()
     assert not (Path(sandbox.root) / ".git").exists()
-    assert rollout_result.with_name("agl-rollout-r1-a1.log").is_file()
+    episode_log = rollout_result.with_name("agl-rollout-r1-a1.log").read_text()
+    assert "rollout=agl-rollout-r1-a1 Delegation done:" in episode_log
+    assert f"done: task=fixture-instance status={'solved' if fixes_bug else 'unsolved'}" in episode_log
     assert [r.url.host for r in requests] == [
         "gateway.invalid",
         "workers.invalid",
@@ -630,8 +660,11 @@ def test_main_with_real_sdk_prepares_fixes_grades_and_publishes(
 
 def test_episode_does_not_publish_reward_when_patch_capture_fails(sandbox, config, rollout_result):
     replies = {
-        "gateway.invalid": [reply("No edits needed")],
-        "workers.invalid": [],
+        "gateway.invalid": [
+            reply(tool="assign_task", arguments={"profile": "research", "prompt": "Inspect"}),
+            reply("Done"),
+        ],
+        "workers.invalid": [reply("No edits needed")],
     }
     with (
         patch.object(run, "load_config", return_value=config),
@@ -757,11 +790,11 @@ def test_single_rollout_fetches_large_test_metadata_and_keeps_token_history(
     assert (second["role"], second["tool_call_id"]) == ("tool", "call-2")
     assert "def add" in first["content"]
     assert "return a - b" in second["content"]
-    assert "Total turns available: 20." in client.requests[0]["messages"][0]["content"]
-    assert "[Tool turns remaining: 19]" in second["content"]
+    assert "Available turns including the final report: 20." in client.requests[0]["messages"][0]["content"]
+    assert "Tool turns remaining" not in second["content"]
     assert client.requests[2]["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4, 5, 6]
     saved = json.loads(rollout_result.read_text())
-    assert saved["reward"] == pytest.approx(1.0 - 0.2 * 360 / 120_360)
+    assert saved["reward"] == pytest.approx(1.0 - 0.35 * 360 / 120_360)
     assert saved["assignment_count"] == 0
     assert saved["orchestrator"]["steps_taken"] == 3
     assert saved["assignments"] == []
@@ -812,7 +845,7 @@ def test_main_publishes_and_saves_even_when_judge_or_feedback_raises(
         run.main(sandbox=sandbox)
 
     assert [c.args[0] for c in send.call_args_list] == ["agent_output", "reward"]
-    expected_reward = 1.0 - 0.2 * 480 / 120_480
+    expected_reward = 1.0 - 0.35 * 480 / 120_480
     assert send.call_args_list[1].args[1]["value"] == pytest.approx(expected_reward)
     assert send.call_args_list[1].args[1]["resolved"] is True
     saved = json.loads(rollout_result.read_text())
@@ -901,6 +934,7 @@ def test_configured_subagent_key_env_and_agl_key_are_required():
     assert run.judge_connection(shared_cfg) == (OPENROUTER_VPS_URL, "router-subagent")
 
     separate_judge = base_agent_settings_dict()
+    separate_judge["oracle"]["models"] = ["test/worker"]
     separate_judge["judge"]["base_url"] = "https://separate-judge.invalid/v1"
     separate_encoded = AgentSettings.model_validate(separate_judge).model_dump_json()
     separate_env = {**shared_env, "ARBAS_AGENT_CONFIG": separate_encoded}
@@ -1015,9 +1049,9 @@ def test_training_reward_uses_yaml_penalty_settings(config):
     )
     solved = Evaluation(resolved=True, reason="", timed_out=False)
     unsolved = Evaluation(resolved=False, reason="", timed_out=False)
-    assert run.training_reward(solved, result, config) == pytest.approx(1 - 0.2 * 20_000 / 140_000)
-    assert run.training_reward(solved, result, config, subagent_tokens=100_000) == pytest.approx(0.9)
-    assert run.training_reward(solved, result, config, subagent_tokens=220_000) == pytest.approx(1 - 0.2 * 2 / 3)
+    assert run.training_reward(solved, result, config) == pytest.approx(1 - 0.35 * 20_000 / 140_000)
+    assert run.training_reward(solved, result, config, subagent_tokens=100_000) == pytest.approx(0.825)
+    assert run.training_reward(solved, result, config, subagent_tokens=220_000) == pytest.approx(1 - 0.35 * 2 / 3)
     assert run.training_reward(unsolved, result, config, subagent_tokens=80_000) == 0.0
     config.mode = "val"
     assert run.training_reward(solved, result, config) == 1.0
@@ -1365,20 +1399,15 @@ def test_openrouter_preflight_sends_runtime_parameters(monkeypatch, config_name)
     monkeypatch.setenv("OPENROUTER_API_KEY", "vps-key")
     validate_openrouter(settings)
 
-    subagents, judge = requests[:-1], requests[-1]
-    assert [request["model"] for request in subagents] == settings.oracle.models
-    for request in subagents:
-        assert request["max_tokens"] == 8192
-        assert request["temperature"] == settings.subagent.temperature
-        assert request["reasoning"] == {"effort": "low"}
-        assert request["provider"] == OPENROUTER_PROVIDER
-        assert "parallel_tool_calls" not in request
-        assert "tool_choice" not in request  # Use the API default, as the rollout worker does.
-    assert judge["max_tokens"] == 1024
-    assert judge["temperature"] == settings.judge.temperature
-    assert judge["reasoning"] == {"enabled": False}
-    assert judge["provider"] == OPENROUTER_PROVIDER
-    assert judge["response_format"] == {"type": "json_object"}
+    assert not settings.oracle.models and not settings.oracle.learn
+    (request,) = requests
+    assert request["model"] == settings.subagent.model == "deepseek/deepseek-v4.1-flash"
+    assert request["max_tokens"] == 8192
+    assert request["temperature"] == settings.subagent.temperature
+    assert request["reasoning"] == {"effort": "low"}
+    assert request["provider"] == OPENROUTER_PROVIDER
+    assert "parallel_tool_calls" not in request
+    assert "response_format" not in request
 
 
 @pytest.mark.parametrize(
@@ -1455,6 +1484,7 @@ def test_research_judge_sees_source_and_failed_reproduction(task, config, sandbo
 
 
 def test_worker_observations_are_compact_and_share_judge_budget(config, sandbox):
+    config.subagent.max_steps = 6
     (Path(sandbox.root) / "calc.py").write_text(("value = " + "1" * 100 + "\n") * 32)
     commands = [f"printf '%s' 'START_{i}" + "x" * 8000 + f"END_{i}'" for i in range(4)]
     worker_client = Client(
@@ -1545,8 +1575,9 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
                 tool="edit_file",
                 arguments={"path": "calc.py", "old_str": "return a * b", "new_str": "return a + b"},
             ),
+            reply(tool="bash", arguments={"command": "printf previous > previous.py"}),
             reply("Corrected"),
-            reply(tool="bash", arguments={"command": "printf note > notes.txt"}),
+            reply(tool="bash", arguments={"command": "rm calc.py && rm previous.py && printf note > notes.txt"}),
             reply("Wrote note"),
             reply(tool="read_file", arguments={"path": "calc.py", "start_line": 1, "end_line": 10}),
             reply("Verified"),
@@ -1564,8 +1595,12 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     assert "+    return a + b" in results[1].step_patch
     assert "return a - b" not in results[1].step_patch
 
-    assert "+++ b/notes.txt" in results[2].step_patch
-    assert "calc.py" not in results[2].step_patch
+    assert results[2].step_patch == ""
+    assert results[2].status == "failed"
+    assert "Source changes were reverted" in results[2].error
+    assert "Source changes were reverted" in root.requests[3]["messages"][-1]["content"]
+    assert (Path(sandbox.root) / "previous.py").read_text() == "previous"
+    assert not (Path(sandbox.root) / "notes.txt").exists()
 
     assert results[3].step_patch == ""
     assert results[3].step_diff_stat == ""
@@ -1585,7 +1620,8 @@ def test_assignment_patches_are_captured_incrementally_across_all_roles(task, co
     final_patch = sandbox.capture_patch()
     assert "-    return a - b" in final_patch
     assert "+    return a + b" in final_patch
-    assert "+++ b/notes.txt" in final_patch
+    assert "+++ b/previous.py" in final_patch
+    assert "notes.txt" not in final_patch
 
 
 def test_subagent_executes_mixed_batches_sequentially_and_rejects_oversized_batches(task, config, sandbox):
@@ -1594,11 +1630,13 @@ def test_subagent_executes_mixed_batches_sequentially_and_rejects_oversized_batc
     for idx in range(1, 10):
         (workdir / f"f{idx}.py").write_text(f"VAL_{idx} = {idx}\n")
 
+    (workdir / "long.py").write_text("long_output = " + repr("x" * 9000) + "\n")
     client = Client(
         [
             reply(
                 calls=[
                     ("find_files", {"pattern": "f1.py"}),
+                    ("read_file", {"path": "long.py"}),
                     ("search_code", {"query": "VAL_2", "file_glob": "f2.py"}),
                     ("read_file", {"path": "calc.py"}),
                     ("edit_file", {"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"}),
@@ -1618,16 +1656,17 @@ def test_subagent_executes_mixed_batches_sequentially_and_rejects_oversized_batc
     assert "return a + b" in (workdir / "calc.py").read_text()
 
     tool_msgs = [m for m in result.messages if m["role"] == "tool"]
-    assert len(tool_msgs) == 5 + 9
-    assert [m["tool_call_id"] for m in tool_msgs[:5]] == ["call-1", "call-2", "call-3", "call-4", "call-5"]
+    assert len(tool_msgs) == 6 + 9
+    assert [m["tool_call_id"] for m in tool_msgs[:6]] == [f"call-{i}" for i in range(1, 7)]
     assert tool_msgs[0]["content"] == "f1.py"
-    assert "VAL_2" in tool_msgs[1]["content"]
-    assert "return a - b" in tool_msgs[2]["content"]
-    assert "Updated calc.py" in tool_msgs[3]["content"]
-    assert "OK" in tool_msgs[4]["content"]
-    assert tool_msgs[:5] == client.requests[1]["messages"][-5:]
-    assert sum("Tool turns remaining" in msg["content"] for msg in tool_msgs[:5]) == 1
-    assert all("At most 8 tool calls" in m["content"] for m in tool_msgs[5:])
+    assert "long_output" in tool_msgs[1]["content"]
+    assert "VAL_2" in tool_msgs[2]["content"]
+    assert "return a - b" in tool_msgs[3]["content"]
+    assert "Updated calc.py" in tool_msgs[4]["content"]
+    assert "<returncode>0</returncode>" in tool_msgs[5]["content"] and "OK" in tool_msgs[5]["content"]
+    assert sum(len(msg["content"]) for msg in tool_msgs[:6]) <= 4500
+    assert tool_msgs[:6] == client.requests[1]["messages"][-6:]
+    assert all("At most 8 tool calls" in m["content"] for m in tool_msgs[6:])
 
 
 def test_profile_max_steps_and_validation_error_field_names(config, sandbox):
@@ -1639,6 +1678,7 @@ def test_profile_max_steps_and_validation_error_field_names(config, sandbox):
     root = Client(
         [
             reply(tool="assign_task", arguments={"profile": "fix"}),
+            reply("Done"),
             reply("Done"),
         ]
     )
@@ -1674,6 +1714,7 @@ def test_readonly_profiles_reject_edit_file_and_orchestrator_rejects_parallel_as
                 ]
             ),
             reply("Done"),
+            reply("Done"),
         ]
     )
     swarm = Orchestrator(config, root, Client([]), sandbox).run("Issue")
@@ -1683,7 +1724,7 @@ def test_readonly_profiles_reject_edit_file_and_orchestrator_rejects_parallel_as
     assert [m["tool_call_id"] for m in tool_replies] == ["call-1", "call-2"]
 
 
-def test_step_patch_is_none_when_tree_snapshot_fails_and_recovers_afterward(task, config, sandbox):
+def test_snapshot_failure_stops_episode_as_infrastructure_error(task, config, sandbox):
     sandbox.setup(task["instance_id"], task["FAIL_TO_PASS"])
     real_snapshot = sandbox.snapshot_tree
     calls = 0
@@ -1717,14 +1758,13 @@ def test_step_patch_is_none_when_tree_snapshot_fails_and_recovers_afterward(task
         ]
     )
     with patch.object(sandbox, "snapshot_tree", side_effect=flaky_snapshot):
-        results = Orchestrator(config, root, worker, sandbox).run("Fix").assignments
+        swarm = Orchestrator(config, root, worker, sandbox).run("Fix")
 
-    assert results[0].step_patch is None
-    assert results[0].step_diff_stat is None
-    assert results[1].step_patch is None
-    assert results[1].step_diff_stat is None
-    assert "-    return a * b" in results[2].step_patch
-    assert "+    return a + b" in results[2].step_patch
+    (result,) = swarm.assignments
+    assert result.step_patch is None
+    assert result.infrastructure_error and swarm.orchestrator.infrastructure_error
+    assert "transient git failure" in result.error
+    assert len(root.requests) == 1
 
 
 def test_training_parser_follows_effective_model(tmp_path):
@@ -1751,6 +1791,7 @@ def test_orchestrator_rejects_blank_prompt_even_with_context(config, sandbox):
     root = Client(
         [
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "   \n", "context": "Final summary"}),
+            reply("Done"),
             reply("Done"),
         ]
     )
@@ -1829,19 +1870,22 @@ def test_prepare_ray_preserves_worker_defaults(monkeypatch):
     assert config.ray_kwargs.ray_init.runtime_env.env_vars["CPATH"] == "/custom/include"
 
 
-def test_extra_assignment_arguments_are_ignored(config, sandbox):
+def test_extra_assignment_arguments_are_rejected_and_early_report_is_corrected_once(config, sandbox):
     root = Client(
         [
             reply(tool="assign_task", arguments={"profile": "fix", "prompt": "Fix", "prompt_2": "Lost instruction"}),
             reply("Done"),
+            reply("Still done"),
         ]
     )
-    worker = Client([reply("Inspected")])
+    worker = Client([])
     result = Orchestrator(config, root, worker, sandbox).run("Issue")
-    assert result.assignments[0].assignment.prompt == "Fix"
-    assert "Lost instruction" not in worker.requests[0]["messages"][-1]["content"]
-    assert result.orchestrator.tool_errors == {}
-    assert len(worker.requests) == 1
+    assert result.assignments == []
+    assert "prompt_2: Extra inputs are not permitted" in root.requests[1]["messages"][-1]["content"]
+    assert root.requests[2]["messages"][-1]["content"] == "Delegate one concrete task before reporting."
+    assert result.orchestrator.tool_errors == {"invalid_arguments": 1}
+    assert result.orchestrator.error == "Final report before any delegation"
+    assert not worker.requests
 
 
 def test_budget_reserves_report_without_extra_request(config, sandbox):
@@ -1854,8 +1898,8 @@ def test_budget_reserves_report_without_extra_request(config, sandbox):
     assert result.status == "completed"
     assert result.summary == "Found evidence; no fix yet"
     assert result.steps_taken == 2
-    assert "Tool turns available: 1." in client.requests[0]["messages"][0]["content"]
-    assert "tools" not in client.requests[-1]
+    assert "Available turns including the final report: 2." in client.requests[0]["messages"][0]["content"]
+    assert client.requests[-1]["tool_choice"] == "none"
     assert "evidence" in json.dumps(client.requests[-1]["messages"])
 
 
@@ -1870,18 +1914,20 @@ def test_orchestrator_reserves_report_and_keeps_token_prefix(config, sandbox):
     final.choices[0].token_ids = [6]
     root = Client([delegation, final])
     failed_check = "bash -c 'printf FAILED; exit 7' | tail -n 1"
-    worker = Client([
-        reply(tool="bash", arguments={"command": failed_check}),
-        reply(tool="bash", arguments={"command": "printf inspected"}),
-        reply("Inspection complete"),
-    ])
+    worker = Client(
+        [
+            reply(tool="bash", arguments={"command": failed_check}),
+            reply(tool="bash", arguments={"command": "printf inspected"}),
+            reply("Inspection complete"),
+        ]
+    )
 
     result = Orchestrator(config, root, worker, sandbox).run("Issue")
     assert len(result.assignments) == 1
     assert result.orchestrator.status == "completed"
-    assert "Delegations available: 1." in root.requests[0]["messages"][0]["content"]
+    assert "Available turns including the final report: 2." in root.requests[0]["messages"][0]["content"]
     request = root.requests[-1]
-    assert "tools" not in request
+    assert request["tool_choice"] == "none"
     assert request["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4]
     observation, reminder = request["messages"]
     handoff = json.loads(observation["content"])
@@ -1891,15 +1937,15 @@ def test_orchestrator_reserves_report_and_keeps_token_prefix(config, sandbox):
     assert "final report" in reminder["content"]
 
 
-def test_budget_reserves_report_empty_summary_sets_step_limit(config, sandbox):
+def test_budget_reserves_report_empty_summary_fails(config, sandbox):
     config.subagent.max_steps = 2
     client = Client([reply(tool="bash", arguments={"command": "printf evidence"}), reply("")])
     worker = SubAgent(
         AgentSpec(name="research_1", profile="research", system_prompt="Research"), client, config, sandbox
     )
     result = worker.execute("Issue", TaskAssignment(agent_name="research_1", prompt="Find bug"), config.subagent)
-    assert result.status == "step_limit"
-    assert "step limit reached" in result.summary
+    assert result.status == "failed"
+    assert result.error == "Empty worker response"
     assert result.steps_taken == 2
 
 
@@ -1913,7 +1959,98 @@ def test_final_report_does_not_execute_a_returned_tool_call(config, sandbox):
     )
     worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
     result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
-    assert result.status == "step_limit"
+    assert result.status == "failed"
     assert result.tool_errors == {"unexpected_call": 1}
     assert "Tool call returned during final report" in result.summary
     assert not (Path(sandbox.root) / "unexpected").exists()
+
+
+@pytest.mark.parametrize("overflows", [False, True])
+def test_policy_receives_full_report_unless_new_result_exceeds_window(config, sandbox, overflows):
+    config.orchestrator.preserve_token_history = True
+    config.orchestrator.trajectory_max_response_length = 24576
+    config.orchestrator.trajectory_max_total_length = 32768
+    config.orchestrator.max_turns = 3
+    workers_report = (
+        "Findings: found calc.py with the reported behavior. "
+        + "details " * (800 if overflows else 1)
+        + "\nChanges: none\nChecks: claim passed\nRemaining: reproduce before fixing."
+    )
+    call = reply(tool="assign_task", arguments={"profile": "research", "prompt": "Reproduce"})
+    call.prompt_token_ids, call.choices[0].token_ids = [1, 2], [3, 4]
+    final = reply("The check failed.")
+    final.prompt_token_ids, final.choices[0].token_ids = [1, 2, 3, 4, 5], [6]
+    request = httpx.Request("POST", "http://gateway.invalid")
+    limit = UnprocessableEntityError(
+        "Context limit",
+        response=httpx.Response(422, request=request),
+        body={"detail": {"code": "continuation_context_limit"}},
+    )
+    root = Client([call, *([limit] if overflows else []), final])
+    worker = Client([reply(tool="bash", arguments={"command": "printf failed; exit 7"}), reply(workers_report)])
+
+    swarm = Orchestrator(config, root, worker, sandbox).run("Issue")
+
+    assert swarm.orchestrator.status == "completed"
+    assert swarm.orchestrator.steps_taken == 2
+    assert len(root.requests) == (3 if overflows else 2)
+    reply_sent = json.loads(root.requests[1]["messages"][0]["content"])
+    assert reply_sent["summary"] == workers_report
+    assert reply_sent["last_command"] == {"command": "printf failed; exit 7", "exit_code": 7, "output": "failed"}
+    assert swarm.assignments[0].summary == workers_report
+    if overflows:
+        original, compact = root.requests[1:]
+        assert original["extra_body"] == compact["extra_body"]
+        assert compact["extra_body"]["prompt_prefix_token_ids"] == [1, 2, 3, 4]
+        assert compact["extra_body"]["continuation_token_limit"] == 24578
+        output = json.loads(compact["messages"][0]["content"])
+        assert output["report_truncated"] and len(output["summary"]) <= 1200
+        assert "Remaining: reproduce before fixing." in output["summary"]
+        assert output["last_command"] == reply_sent["last_command"]
+
+
+def test_worker_usage_separates_missing_cost_estimates_and_explicit_zero(config, sandbox):
+    config.openrouter_prices[config.subagent.model] = (1.0, 2.0)
+    action = reply(tool="bash", arguments={"command": "printf evidence"})
+    payload = action.model_dump()
+    payload["provider"] = "Test upstream"
+    payload["usage"].update(cost=0.0, prompt_tokens_details={"cached_tokens": 0})
+    action = ChatCompletion.model_validate(payload)
+    client = Client([action, reply("Findings: evidence")])
+    worker = SubAgent(AgentSpec(name="fix_1", profile="fix", system_prompt="Fix"), client, config, sandbox)
+    result = worker.execute("Issue", TaskAssignment(agent_name="fix_1", prompt="Fix"), config.subagent)
+    first, second = result.model_calls
+    assert first.provider == "Test upstream" and first.finish_reason == "tool_calls"
+    assert first.usage.actual_cost_usd == 0.0 and first.usage.cached_tokens == 0
+    assert first.usage.estimated_cost_usd is None
+    assert second.provider is None and second.finish_reason == "stop"
+    assert second.usage.actual_cost_usd is None and second.usage.cached_tokens is None
+    assert second.usage.estimated_cost_usd == pytest.approx(0.00014)
+    assert result.usage.actual_cost_usd == 0.0 and result.usage.estimated_cost_usd == pytest.approx(0.00014)
+
+
+@pytest.mark.parametrize("defect", ["branch", "python"])
+def test_defective_task_is_rejected_before_model_requests(defect, task, rollout_result, sandbox, config, monkeypatch):
+    if defect == "branch":
+        original = run._load_rollout_input
+
+        def missing_branch():
+            row = original()
+            meta = json.loads(row["eval_meta"])
+            meta["instance_id"] = "missing-task-branch"
+            return {**row, "eval_meta": json.dumps(meta)}
+
+        monkeypatch.setattr(run, "_load_rollout_input", missing_branch)
+    else:
+        venv = Path(sandbox.root) / ".venv"
+        venv.mkdir()
+    with (
+        patch.object(run, "load_config", return_value=config),
+        patch.object(run, "OpenAI") as api,
+        pytest.raises(run.TaskSetupError, match=r"branch .* is missing|Cannot import pytest"),
+    ):
+        run.main(sandbox=sandbox)
+    api.assert_not_called()
+    (trace,) = rollout_result.parent.glob("*.json")
+    saved = json.loads(trace.read_text())
+    assert saved["task_setup_failed"] and not saved["reward_published"]

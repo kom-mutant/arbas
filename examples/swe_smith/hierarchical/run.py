@@ -25,7 +25,7 @@ from .agents import Orchestrator
 from .config import Config, RewardSettings, load_config
 from .oracle import ModelRouter
 from .prompts import JUDGE_PROMPT
-from .sandbox import ContainerSandbox, Evaluation, select_eval_nodes, truncate_excerpt
+from .sandbox import ContainerSandbox, Evaluation, TaskSetupError, select_eval_nodes, truncate_excerpt
 from .types import AgentRunResult, AssignmentResult, Judgment, SemanticScore, SwarmResult
 
 log = logging.getLogger(__name__)
@@ -98,26 +98,37 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
         started_at=started_at,
         mode=config.mode,
     )
-    container: AbstractContextManager[ContainerSandbox] = (
-        nullcontext(sandbox)
-        if sandbox is not None
-        else ContainerSandbox(
+
+    def make_container(name: str) -> ContainerSandbox:
+        return ContainerSandbox(
             task["image_name"],
-            job_name,
+            name,
             run_dir=run_dir,
             cpus=config.sandbox.cpus,
             memory=config.sandbox.memory,
             ttl_seconds=max(config.sandbox.eval_timeout + 3600, 7200),
             image_cache_gib=config.sandbox.image_cache_gib,
         )
+
+    container: AbstractContextManager[ContainerSandbox] = (
+        nullcontext(sandbox) if sandbox is not None else make_container(job_name)
     )
+    test_nodes = fail_to_pass + pass_to_pass
+
+    def baseline_collects() -> bool:
+        with make_container(f"{job_name}-baseline") as baseline:
+            baseline.setup(instance_id, test_nodes)
+            return baseline.collects_tests(test_nodes, config.sandbox.eval_timeout)
 
     try:
-        log.info("Episode start: instance=%s max_turns=%d", instance_id, config.orchestrator.max_turns)
+        log.info("Episode start: task=%s stage=setup", instance_id)
         with container as box:
-            box.setup(instance_id, fail_to_pass + pass_to_pass)
+            if not fail_to_pass:
+                raise TaskSetupError("No FAIL_TO_PASS nodes")
+            box.setup(instance_id, test_nodes)
             solve_started = time.perf_counter()
             outcome.timings_s["setup"] = solve_started - started
+            log.info("Episode stage: task=%s stage=solve setup_s=%.1f", instance_id, solve_started - started)
             swarm = _solve(problem, config, box, router)
             outcome.timings_s["solve"] = time.perf_counter() - solve_started
             outcome.submitted = swarm.orchestrator.status == "completed"
@@ -128,7 +139,7 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
                 None,
             )
             if failed is not None:
-                raise RuntimeError(f"Model request failed for {failed.agent_name}: {failed.error}")
+                raise RuntimeError(f"Rollout failed for {failed.agent_name}: {failed.error}")
 
             try:
                 outcome.patch = box.capture_patch()
@@ -136,11 +147,26 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
                 outcome.patch_error = str(exc)
                 raise
 
-            eval_started = time.perf_counter()
-            outcome.evaluation = box.evaluate(eval_meta, config.sandbox.eval_timeout, f2p_only=f2p_only)
-            outcome.timings_s["evaluation"] = time.perf_counter() - eval_started
-            if outcome.evaluation.infrastructure_error:
-                raise RuntimeError(outcome.evaluation.reason)
+        eval_started = time.perf_counter()
+        log.info(
+            "Episode stage: task=%s stage=evaluate patch_bytes=%d", instance_id, len((outcome.patch or "").encode())
+        )
+        # Commands can change the image's Python and its packages in the agent container.
+        # Grade the captured source patch in a second container with the stock environment.
+        evaluator = make_container(f"{job_name}-eval") if sandbox is None else nullcontext(box)
+        with evaluator as clean:
+            if sandbox is None:
+                clean.setup(instance_id, test_nodes)
+                clean.apply_patch(outcome.patch)
+            outcome.evaluation = clean.evaluate(
+                eval_meta,
+                config.sandbox.eval_timeout,
+                f2p_only=f2p_only,
+                baseline_collects=baseline_collects if sandbox is None and outcome.patch else None,
+            )
+        outcome.timings_s["evaluation"] = time.perf_counter() - eval_started
+        if outcome.evaluation.infrastructure_error:
+            raise RuntimeError(outcome.evaluation.reason)
 
         subagent_tokens = sum(agent.usage.total_tokens for agent in swarm.assignments)
         outcome.reward = training_reward(outcome.evaluation, swarm.orchestrator, config, subagent_tokens)
@@ -165,26 +191,38 @@ def _run_episode(run_dir: Path, job_name: str, output_dir: Path, sandbox: Contai
         if router is not None and outcome.reward_published:
             router.feedback(scores, swarm.assignments, resolved=outcome.evaluation.resolved)
     except Exception as exc:
+        outcome.task_setup_failed = isinstance(exc, TaskSetupError)
         outcome.infrastructure_error = str(exc)
         raise
     finally:
         outcome.timings_s["rollout_wall"] = time.perf_counter() - started
         if router is not None:
             router.release()
+        economy = rollout_metrics(outcome, swarm, router)
         if os.environ.get("AGL_ROLLOUT_URL"):
-            post_event("episode_metrics", rollout_metrics(outcome, swarm, router))
+            post_event("episode_metrics", economy)
+        evaluation = outcome.evaluation
+        status = "solved" if evaluation and evaluation.resolved else "unsolved"
+        if outcome.infrastructure_error is not None:
+            status = "invalid"
         log.info(
-            "done: mode=%s submitted=%s patch=%s patch_error=%s reward=%s published=%s turns=%d reason=%s",
-            outcome.mode,
+            "done: task=%s status=%s submitted=%s reward=%s published=%s turns=%d delegations=%d "
+            "policy_in=%d policy_out=%d subagent_in=%d subagent_out=%d wall_s=%.1f reason=%s",
+            instance_id,
+            status,
             outcome.submitted,
-            f"{len(outcome.patch)}B" if outcome.patch is not None else "error",
-            bool(outcome.patch_error),
             f"{outcome.reward:.3f}" if outcome.reward is not None else "none",
             outcome.reward_published,
             outcome.turns,
-            outcome.evaluation.reason if outcome.evaluation is not None else "incomplete",
+            economy.get("assignments", 0),
+            economy.get("usage/policy/prompt_tokens", 0),
+            economy.get("usage/policy/completion_tokens", 0),
+            economy.get("usage/subagent/prompt_tokens", 0),
+            economy.get("usage/subagent/completion_tokens", 0),
+            outcome.timings_s["rollout_wall"],
+            " ".join((outcome.infrastructure_error or (evaluation.reason if evaluation else "incomplete")).split()),
         )
-        write_episode_file(output_dir, outcome, config, swarm, router)
+        write_episode_file(output_dir, outcome, config, swarm, router, economy)
 
 
 def _solve(problem: str, config: Config, box: ContainerSandbox, router: ModelRouter | None) -> SwarmResult:
@@ -215,6 +253,7 @@ class EpisodeOutcome:
     patch: str | None = None
     patch_error: str | None = None
     infrastructure_error: str | None = None
+    task_setup_failed: bool = False
     evaluation: Evaluation | None = None
     reward: float | None = None
     reward_published: bool = False
@@ -233,14 +272,17 @@ class EpisodeOutcome:
             "job_name": self.job_name,
             "instance_id": self.instance_id,
             "reward": self.reward,
-            "raw_reward": float(ev.resolved) if ev is not None else None,
+            "raw_reward": float(ev.resolved) if ev is not None and not ev.infrastructure_error else None,
             "reward_computed": self.reward is not None,
             "reward_published": self.reward_published,
             "resolved": ev.resolved if ev is not None else False,
             "submitted": self.submitted,
             "reason": ev.reason if ev is not None else "evaluation did not complete",
+            "test_counts": ev.test_counts if ev is not None else None,
             "eval_timeout": ev.timed_out if ev is not None else False,
             "patch_error": self.patch_error,
+            "infrastructure_error": self.infrastructure_error,
+            "task_setup_failed": self.task_setup_failed,
             "turns": self.turns,
             "max_prompt_tokens": self.max_prompt_tokens,
             "judged_assignments": self.judged_assignments,
@@ -446,6 +488,7 @@ def publish_outcome(outcome: EpisodeOutcome) -> bool:
             "raw_value": float(outcome.evaluation.resolved),
             "resolved": outcome.evaluation.resolved,
             "reason": outcome.evaluation.reason,
+            "test_counts": outcome.evaluation.test_counts,
             "n_turns": outcome.turns,
             "max_prompt_tokens": outcome.max_prompt_tokens,
             "eval_timeout": outcome.evaluation.timed_out,
@@ -459,9 +502,11 @@ def publish_outcome(outcome: EpisodeOutcome) -> bool:
 def rollout_metrics(outcome: EpisodeOutcome, swarm: SwarmResult | None, router: ModelRouter | None) -> dict[str, float]:
     metrics: dict[str, float] = defaultdict(float)
     for name, elapsed in outcome.timings_s.items():
-        metrics[f"episode_seconds/{name}"] = elapsed
+        if elapsed is not None:
+            metrics[f"episode_seconds/{name}"] = elapsed
     metrics["episodes"] = 1
     metrics["infrastructure_failures"] = float(outcome.infrastructure_error is not None)
+    metrics["task_setup_failures"] = float(outcome.task_setup_failed)
     if swarm is None:
         return dict(metrics)
 
@@ -477,6 +522,12 @@ def rollout_metrics(outcome: EpisodeOutcome, swarm: SwarmResult | None, router: 
             metrics[f"usage/{key}/completion_tokens"] += usage.completion_tokens
             metrics[f"usage/{key}/usd"] += usage.cost_usd
             metrics[f"usage/{key}/estimated_cost_assignments"] += usage.cost_estimated
+            if usage.actual_cost_usd is not None:
+                metrics[f"usage/{key}/actual_usd"] += usage.actual_cost_usd
+            if usage.estimated_cost_usd is not None:
+                metrics[f"usage/{key}/estimated_usd"] += usage.estimated_cost_usd
+            if usage.cached_tokens is not None:
+                metrics[f"usage/{key}/cached_tokens"] += usage.cached_tokens
     metrics["assignments"] = len(swarm.assignments)
     if router is not None:
         for _, decision in router.choices:
@@ -497,12 +548,13 @@ def write_episode_file(
     config: Config,
     swarm: SwarmResult | None,
     router: ModelRouter | None,
+    economy: dict[str, float],
 ) -> Path:
     suffix = ".json.gz" if config.sandbox.compress_traces else ".json"
     output_path = output_dir / (outcome.instance_id.replace("/", "__") + suffix)
     metrics = outcome.metrics()
     metrics["assignment_count"] = len(swarm.assignments) if swarm is not None else 0
-    metrics["economy"] = rollout_metrics(outcome, swarm, router)
+    metrics["economy"] = economy
     payload: dict[str, Any] = {
         **metrics,
         "patch": outcome.patch,
@@ -520,20 +572,22 @@ def write_episode_file(
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(output_path)
     log.info("saved episode: %s (rollout_wall=%.2fs)", output_path, outcome.timings_s["rollout_wall"])
-    log.info("episode_metrics=%s", json.dumps(metrics, ensure_ascii=False))
     return output_path
 
 
 @contextmanager
 def _episode_log(path: Path) -> Iterator[None]:
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    formatter = logging.Formatter(f"%(asctime)s %(levelname)s rollout={path.stem} %(message)s")
     stdout = logging.StreamHandler(sys.stdout)
     stdout.setFormatter(formatter)
     file = logging.FileHandler(path, encoding="utf-8")
     file.setFormatter(formatter)
     root = logging.getLogger()
     previous_level = root.level
+    http_logger = logging.getLogger("httpx")
+    previous_http_level = http_logger.level
     root.setLevel(logging.INFO)
+    http_logger.setLevel(logging.WARNING)
     root.addHandler(stdout)
     root.addHandler(file)
     try:
@@ -543,6 +597,7 @@ def _episode_log(path: Path) -> Iterator[None]:
         root.removeHandler(file)
         file.close()
         root.setLevel(previous_level)
+        http_logger.setLevel(previous_http_level)
 
 
 def _rollout_job_name() -> str:

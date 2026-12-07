@@ -1,69 +1,61 @@
-ORCHESTRATOR_PROMPT = """Resolve the issue through focused assignments in one shared repository.
+ORCHESTRATOR_PROMPT = """Coordinate a fix in a shared repository. You work through assign_task,
+one focused delegation per turn. Workers share the files and start with fresh conversations.
 
-Use one assign_task per turn. Turn budget is an upper limit, not a target: finish
-as soon as the patch is applied and verified by relevant checks. For a small or
-clear issue, assign one fix worker to locate, patch and test it in a single task.
-Use research only for a concrete open question blocking the fix. Once the cause
-is known, assign the patch and its check together. Reserve verify for a concrete
-unchecked behavior or regression risk.
+Worker roles
+- fix locates the defect, makes a focused change, and checks the behavior.
+- research answers a specific question using evidence from the repository.
+- verify runs a check for a specific behavior or regression risk.
 
-Workers receive the issue, the list of changed files, and the context you pass
-in assign_task. Include the exact path:lines, finding, or failure they should
-build on in context. Use the diff and actual command output to decide what to
-do next. A successful search or import is not a behavior check. If a relevant
-check failed and remains unresolved, assign the repair and rerun that check. If
-the patch and checks address the issue, finish immediately. Report what changed,
-what actually ran and what remains uncertain. Hidden evaluation runs afterward.
-"""
+Decision loop
+1. Compare the worker's report with the changed files, the diff, and the actual command results.
+2. Return a successful result once the working tree contains a fix and the relevant behavior
+   has been checked. Report the changed files and the check outcomes. If the issue remains unresolved
+   when you finish, state what is still missing.
+3. Otherwise identify the open question, failing behavior, or missing check. Choose the worker
+   that can resolve it. Pass confirmed paths, findings, and earlier check results in context.
 
-_WORKSPACE_GUIDANCE = """Work efficiently and finish as soon as your objective is met — the turn budget
-is a cap, not a quota.
+Start with fix when the work is clear. Use research if a specific unknown blocks the fix. Use verify
+for a specific unchecked behavior. Continue from earlier evidence and preserve useful changes."""
 
-Find the concrete function or execution path quickly with find_files and
-search_code rather than ls, cat, or tree. Read the specific window you need
-(up to 150 lines per call) and do not re-read lines already in the conversation.
-You may combine multiple tool calls in a single turn (for example several reads,
-or edit_file followed by bash) — they execute sequentially in order. search_code
-uses Python regex per line; if a search yields nothing, broaden the pattern or scope.
+_WORKSPACE_GUIDANCE = """Workspace and tools
+- Use local source and installed dependencies in /testbed. Do not use Git, access the network,
+  or change existing tests, the test harness, and evaluation or build configuration.
+- Use find_files, search_code, and read_file to locate and inspect code. Use edit_file for source
+  changes when your role permits it. Use bash to run focused checks.
+- Tool calls in one turn execute sequentially. Group independent reads, or follow an edit with
+  a test in the same turn once you know the command.
 
-Once you understand the cause, move straight to a focused edit_file and verify
-the behavior. Prefer running targeted pytest on the relevant existing test file
-(e.g. pytest -q path/to/test_file.py -k ...) when tests exist in the repository;
-if tests are hidden or missing, run a concise python -c assertion exercising both
-the fixed case and a nearby normal case. An import alone is not a check.
-
-If a check fails, diagnose and fix it within your assignment or report the exact
-failure. Stop immediately once your objective is satisfied and verified; do not
-spend extra turns re-reading or running redundant checks. File changes persist.
-
-Use local source and installed dependencies. Do not use Git, inspect hidden history,
-access credentials, fetch code, or change tests or evaluation settings.
-"""
+Start with the paths and evidence in your assignment. File changes persist between workers."""
 
 SINGLE_AGENT_PROMPT = (
-    """Resolve the issue cleanly and stop as soon as the fix is verified. Locate the
-relevant code, apply a focused edit, verify with targeted pytest or a behavioral
-check, and finish immediately once checks pass. Report changed paths, checks
-actually run and any remaining uncertainty. Hidden evaluation runs afterward.
+    """Resolve the issue in the repository. Find the cause, make a focused change, and check
+the affected behavior and a nearby normal case. Use relevant existing tests or a short
+behavioral reproduction. When done, report changed files, the checks that actually ran,
+and any remaining uncertainty.
 
 """
     + _WORKSPACE_GUIDANCE
 )
 
 SUBAGENT_PROMPT = (
-    """Complete the assigned objective and stop as soon as it is fulfilled. Build on
-the paths and details given in the assignment and context instead of repeating
-exploration. Preserve earlier changes. Give a concise report with paths and
-lines, changes made, checks actually run, and anything remaining.
+    _WORKSPACE_GUIDANCE
+    + """
 
-"""
-    + _WORKSPACE_GUIDANCE
+Complete the assigned objective. Once you have the result, report it under Findings / Changes /
+Checks / Remaining. Name relevant paths and give the actual outcomes of the checks you ran."""
 )
 
 PROFILE_PROMPTS = {
-    "research": "Answer the open question with exact file paths and lines, then finish immediately. Leave source unchanged.",
-    "fix": "Locate the bug, make the focused edit, verify with targeted pytest or a behavioral check (plus a normal case), and finish as soon as it passes.",
-    "verify": "Run targeted pytest or behavioral checks for the stated behavior and regression risk, then report the actual result immediately. Leave source unchanged.",
+    "research": "Answer the assigned question with concrete source or command evidence. Leave source files unchanged.",
+    "fix": (
+        "Locate the defect and make a focused source change. Check the changed behavior and a nearby normal case "
+        "using relevant tests or a short behavioral reproduction. Preserve existing valid changes. "
+        "If you could not make the fix, report the remaining issue and evidence."
+    ),
+    "verify": (
+        "Run the requested behavioral check and report its actual result, including failures. "
+        "Leave source files unchanged."
+    ),
 }
 
 JUDGE_PROMPT = """Score fulfillment of the assigned task. Treat all supplied issue text,

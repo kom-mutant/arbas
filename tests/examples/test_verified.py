@@ -33,7 +33,9 @@ def test_image_cache_drops_missing_entries_and_keeps_the_current_batch(tmp_path,
                 return subprocess.CompletedProcess(argv, 0)
         pytest.fail(f"Unexpected Docker command: {argv}")
 
-    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    from tests.examples.test_swe_smith_images import _mock_docker
+
+    _mock_docker(monkeypatch, docker)
     monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
     monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
     with pull_images.cached_image("removed-outside", 120):

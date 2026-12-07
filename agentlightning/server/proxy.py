@@ -125,12 +125,25 @@ async def forward_request(
 
         started_at = time.perf_counter()
         prefix = body.pop("prompt_prefix_token_ids", None)
+        token_limit = body.pop("continuation_token_limit", None)
+        if token_limit is not None:
+            max_tokens = body.get("max_tokens")
+            if (
+                prefix is None
+                or type(token_limit) is not int
+                or token_limit < 1
+                or type(max_tokens) is not int
+                or max_tokens < 1
+            ):
+                raise HTTPException(
+                    status_code=400, detail="Continuation token limit requires a prefix and positive max_tokens"
+                )
         if prefix is None:
             response = await _send_upstream_with_retries(client=client, url=url, body=body)
         else:
             if upstream_path != "chat/completions" or not isinstance(prefix, list) or not prefix:
                 raise HTTPException(status_code=400, detail="Expected a nonempty token prefix for chat continuation")
-            response = await _continue_chat(client, server.endpoint.rstrip("/"), body, prefix)
+            response = await _continue_chat(client, server.endpoint.rstrip("/"), body, prefix, token_limit)
         latency_ms = (time.perf_counter() - started_at) * 1000
         response_body = (
             response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
@@ -156,7 +169,7 @@ async def forward_request(
 
 
 async def _continue_chat(
-    client: httpx.AsyncClient, endpoint: str, body: dict[str, Any], prefix: list[int]
+    client: httpx.AsyncClient, endpoint: str, body: dict[str, Any], prefix: list[int], token_limit: int | None = None
 ) -> httpx.Response:
     """Render new messages, generate from the exact prefix, and reuse vLLM's chat parser."""
     chat_request = {
@@ -173,6 +186,12 @@ async def _continue_chat(
     if prefix[-1] == suffix[0]:
         suffix = suffix[1:]
     prompt_ids = prefix + suffix
+    # Check the actual rendered tokens before requesting a generation or recording a model event.
+    if token_limit is not None and len(prompt_ids) + body["max_tokens"] > token_limit:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "continuation_context_limit", "prompt_tokens": len(prompt_ids), "limit": token_limit},
+        )
     generation_request["token_ids"] = prompt_ids
 
     generate_url = f"{endpoint.removesuffix('/v1')}/inference/v1/generate"

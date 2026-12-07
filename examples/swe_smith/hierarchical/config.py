@@ -13,6 +13,8 @@ class OrchestratorSettings(ModelSettings):
 
     max_turns: int = Field(ge=1)
     preserve_token_history: bool = False
+    trajectory_max_response_length: int | None = None
+    trajectory_max_total_length: int = 32768
 
 
 class SubagentSettings(ModelSettings):

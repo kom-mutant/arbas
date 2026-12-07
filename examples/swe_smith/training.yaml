@@ -6,7 +6,7 @@ experiment:
 data:
   train_files: train.jsonl
   val_files: val.jsonl
-  max_train_instances: 2000
+  max_train_instances: null
   train_batch_size: 8
   max_prompt_length: 8192
   max_response_length: 24576
@@ -23,7 +23,7 @@ agents:
     google/gemma-4-26b-a4b-it: [0.048, 0.173]
   orchestrator:
     model: auto
-    max_turns: 7
+    max_turns: 6
     max_tokens: 4096
     temperature: ${actor_rollout_ref.rollout.temperature}
     reasoning: null
@@ -31,21 +31,18 @@ agents:
   subagent:
     base_url: https://vm-863041.tail2a708c.ts.net/v1
     api_key_env: OPENROUTER_API_KEY
-    model: qwen/qwen3.7-flash
+    model: deepseek/deepseek-v4.1-flash
     max_steps:
-      research: 7
+      research: 5
       fix: 11
-      verify: 7
+      verify: 5
     max_tokens: 8192
     temperature: 0.7
     reasoning: {effort: low}
 
   oracle:
-    models:
-      - qwen/qwen3.7-flash
-      - deepseek/deepseek-v4.1-flash
-      - minimax/minimax-m3.1-flash
-    learn: true
+    models: []
+    learn: false
     feedback: semantic
     alpha_ucb: 0.3
     cost_weight: 0.2
@@ -63,7 +60,7 @@ agents:
     reasoning: {enabled: false}
 
   sandbox:
-    max_workers: 8
+    max_workers: 16
     cpus: 1.0
     memory: 6g
     cmd_timeout: 120
@@ -77,7 +74,7 @@ agents:
 
   reward:
     token_ref: 120000
-    token_penalty: 0.2
+    token_penalty: 0.35
 
 
 actor_rollout_ref:
@@ -147,6 +144,25 @@ ray_kwargs:
         MAX_JOBS: "2"
 
 agentlightning:
+  wandb_metrics:
+    - "quality/*"
+    - "efficiency/*"
+    - "val/*"
+    - rollouts/infrastructure_failures
+    - rollouts/task_setup_failures
+    - training/reward
+    - training/n_incomplete_groups
+    - training/zero_variance_group_fraction
+    - training/n_group_steps_skipped
+    - actor/grad_norm
+    - actor/loss
+    - actor/lr
+    - timing_s/step
+    - timing_s/gen
+    - timing_s/update_actor
+    - timing_s/save_checkpoint
+    - "timing/worker_*_s_per_rollout"
+    - timing/rollout_queue_wait_s/p90
   checkpoint_retention: 1
   rollout_trace_limit_gib: 8
   complete_grpo_groups: true

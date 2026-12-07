@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import sys
 import weakref
 import zipfile
@@ -742,3 +743,77 @@ def test_load_pil_image_fetches_remote_url_by_default(monkeypatch: pytest.Monkey
 
     assert image.size == (2, 2)
     assert image.mode == "RGB"
+
+
+@pytest.mark.parametrize("long_report", [False, True])
+def test_qwen35_report_tokens_preserve_mask_and_logprobs(long_report):
+    tokenizer_path = os.environ.get("ARBAS_QWEN35_TOKENIZER_JSON")
+    if not tokenizer_path:
+        pytest.skip("Set ARBAS_QWEN35_TOKENIZER_JSON to the pinned tokenizer.json")
+    from tokenizers import Tokenizer
+
+    from examples.swe_smith.hierarchical.agents import ORCHESTRATOR_TOOLS
+    from tests.examples.test_swe_run_workflow import _qwen35_template
+
+    tokenizer = Tokenizer.from_file(tokenizer_path)
+    template = _qwen35_template()
+
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    def prompt(messages, continuation=False):
+        return encode(
+            template.render(
+                messages=messages,
+                tools=ORCHESTRATOR_TOOLS,
+                add_generation_prompt=True,
+                agl_continue_turn=continuation,
+            )
+        )
+
+    first_prompt = prompt(
+        [{"role": "system", "content": "Resolve via delegation."}, {"role": "user", "content": "Issue"}]
+    )
+    first_response = encode(
+        "</think>\n\n<tool_call>\n<function=assign_task>\n<parameter=profile>\nfix\n</parameter>\n"
+        "<parameter=prompt>\nFix issue\n</parameter>\n</function>\n</tool_call><|im_end|>"
+    )
+    report = "Findings: measured from source. " * (160 if long_report else 1)
+    report += "\nChanges: calc.py\nChecks: exit 0\nRemaining: none"
+    suffix = prompt([{"role": "tool", "content": json.dumps({"summary": report})}], continuation=True)
+    assert suffix[0] == first_response[-1] == tokenizer.token_to_id("<|im_end|>")
+    suffix = suffix[1:]
+    final_response = encode("</think>\n\nFinished.<|im_end|>")
+    triplets = [
+        _triplet(first_prompt, first_response),
+        _triplet(first_prompt + first_response + suffix, final_response),
+    ]
+    rollout = CompletedRollout(
+        rollout_id="r1",
+        data_id="d1",
+        step=0,
+        sample_idx_in_step=0,
+        enqueue_time=0.0,
+        final_reward=1.0,
+        triplets=triplets,
+    )
+    adapter = RolloutAdapter(
+        max_prompt_length=8192,
+        max_response_length=24576,
+        max_total_length=32768,
+        device=torch.device("cpu"),
+        pad_token_id=0,
+        trace_aggregator_level="trajectory",
+        tokenizer=tokenizer,
+        require_valid_trajectory=True,
+    )
+    batch, metrics = adapter.get_train_data_batch([rollout])
+    expected = first_response + suffix + final_response
+    count = len(expected)
+    assert metrics["training/n_trace_merge_mismatch_rows"] == 0
+    assert batch.batch["responses"][0, :count].tolist() == expected
+    assert batch.batch["response_mask"][0, :count].tolist() == [1] * len(first_response) + [0] * len(suffix) + [
+        1
+    ] * len(final_response)
+    expected_probs = [-0.1] * len(first_response) + [0.0] * len(suffix) + [-0.1] * len(final_response)
+    torch.testing.assert_close(batch.batch["rollout_log_probs"][0, :count], torch.tensor(expected_probs))

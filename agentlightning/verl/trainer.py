@@ -11,7 +11,9 @@ import random
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 from pathlib import Path
 from pprint import pprint
 from typing import Any, TypeVar
@@ -46,6 +48,7 @@ from .agl_rollout_manager import (
     CompletedRollout,
     EnqueuedRollout,
 )
+from .episode_metrics import summarize_episodes
 from .grpo_groups import select_grpo_rows
 from .per_rollout_loss import (
     CISPO_PER_ROLLOUT_MEAN_LOSS_MODE,
@@ -74,11 +77,23 @@ def _batch_dict_len(batch: dict[str, Any] | None) -> int:
     return len(next(iter(batch.values())))
 
 
-def _log_step_metrics(logger: Tracking, data: dict[str, Any], step: int) -> None:
+def _log_step_metrics(
+    logger: Tracking, data: dict[str, Any], step: int, *, wandb_metrics: Sequence[str] | None = None
+) -> None:
     logger.log(data=data, step=step, backend=logger.logger.keys() - {"wandb"})
     if wandb_logger := logger.logger.get("wandb"):
         # Each call has the entire step. W&B buffers explicit steps unless committed.
-        wandb_logger.log(data=data, step=step, commit=True)
+        selected = (
+            data
+            if wandb_metrics is None
+            else {
+                name: value
+                for name, value in data.items()
+                if any(fnmatchcase(name, pattern) for pattern in wandb_metrics)
+            }
+        )
+        if selected:
+            wandb_logger.log(data=selected, step=step, commit=True)
 
 
 def _grpo_group_metrics(batch: Any) -> dict[str, int]:
@@ -504,6 +519,16 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             for rollout in completed_rollouts:
                 for name, value in rollout.episode_metrics.items():
                     episode_metrics[name] += value
+            outcomes = summarize_episodes(completed_rollouts, episode_metrics)
+            metrics.update(outcomes)
+            if episode_metrics:
+                print(
+                    f"Batch outcomes: step={self.global_steps} "
+                    f"solved_rollouts={outcomes['quality/rollouts_solved']}/{outcomes['quality/rollouts_evaluated']} "
+                    f"solved_tasks={outcomes['quality/tasks_with_solution']} "
+                    f"ungraded_rollouts={outcomes['quality/rollouts_without_evaluation']} "
+                    f"subagent_in={episode_metrics.get('usage/subagent/prompt_tokens', 0):.0f}"
+                )
             for name, value in episode_metrics.items():
                 metrics[f"rollouts/{name}"] = value
                 if name.endswith("/score_sum"):
@@ -853,6 +878,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
         self._checkpoint_epoch = None
         self._carry_over_rollouts = []
         self._load_checkpoint()
+        wandb_metrics = self.config.agentlightning.get("wandb_metrics")
         # Push loaded weights before the first rollout or validation.
         self.checkpoint_manager.update_weights(self.global_steps)  # pyright: ignore[reportOptionalMemberAccess]
 
@@ -860,7 +886,7 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
-            _log_step_metrics(logger, val_metrics, self.global_steps)
+            _log_step_metrics(logger, val_metrics, self.global_steps, wandb_metrics=wandb_metrics)
             if self.config.trainer.get("val_only", False):
                 return
 
@@ -916,8 +942,9 @@ class AgentLightningRayPPOTrainer(RayPPOTrainer):
             if stop_requested or save_periodic:
                 with marked_timer("save_checkpoint", timing_raw):
                     self._save_checkpoint()
+                metrics["timing_s/save_checkpoint"] = timing_raw["save_checkpoint"]
 
-            _log_step_metrics(logger, metrics, self.global_steps)
+            _log_step_metrics(logger, metrics, self.global_steps, wandb_metrics=wandb_metrics)
 
             if is_last_step or stop_requested:
                 if stop_requested and not is_last_step:

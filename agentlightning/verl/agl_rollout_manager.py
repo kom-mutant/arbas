@@ -79,6 +79,7 @@ class CompletedRollout(BaseModel):
     running_at: float | None = None
     finished_at: float | None = None
     final_reward: float | None = None
+    retries: int = 0
     episode_metrics: dict[str, float] = Field(default_factory=dict)
     triplets: list[Triplet] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -86,6 +87,21 @@ class CompletedRollout(BaseModel):
     triplet_events: list[dict[str, Any]] = Field(default_factory=list)
     rollout_state: RolloutState | None = None
     error_message: str | None = None
+
+    @property
+    def evaluation(self) -> dict[str, Any] | None:
+        """The binary test outcome attached to a valid terminal reward, when supplied by the evaluator."""
+        if (
+            self.final_reward is None
+            or not math.isfinite(self.final_reward)
+            or self.rollout_state not in (None, RolloutState.SUCCEEDED)
+        ):
+            return None
+        for event in reversed(self.events):
+            if event["event_type"] == "reward":
+                data = event["data"]
+                return data if isinstance(data.get("resolved"), bool) else None
+        return None
 
 
 @dataclass
@@ -540,6 +556,7 @@ class AglRolloutManagerBase:
             running_at=enqueued_rollout.running_at,
             finished_at=finished_at,
             final_reward=final_reward,
+            retries=enqueued_rollout.retries,
             episode_metrics=episode_metrics,
             triplets=triplets,
             metadata=metadata,
@@ -588,6 +605,9 @@ class AglRolloutManager(AglRolloutManagerBase):
         completed_rollouts: list[CompletedRollout] = []
         num_succeeded = 0
         num_failed = 0
+        num_evaluated = 0
+        num_solved = 0
+        num_retries = 0
         last_progress: tuple[int, int, int] | None = None
 
         while pending:
@@ -611,12 +631,15 @@ class AglRolloutManager(AglRolloutManagerBase):
                 reward = completed.final_reward
                 if state == RolloutState.SUCCEEDED and reward is not None and math.isfinite(reward):
                     num_succeeded += 1
-                elif enqueued_rollout.retries < self._max_rollout_retries:
+                elif enqueued_rollout.retries < self._max_rollout_retries and not completed.episode_metrics.get(
+                    "task_setup_failures"
+                ):
                     retry = self._retry_rollout(
                         enqueued_rollout.model_copy(update={"episode_metrics": completed.episode_metrics}),
                         is_train=is_train,
                     )
                     pending[retry.rollout_id] = retry
+                    num_retries += 1
                     print(f"AglRolloutManager: retrying {rollout_id} as {retry.rollout_id}")
                     continue
                 elif self._max_rollout_retries or state != RolloutState.SUCCEEDED:
@@ -625,12 +648,16 @@ class AglRolloutManager(AglRolloutManagerBase):
                 else:
                     num_succeeded += 1
                 completed_rollouts.append(completed)
+                if (evaluation := completed.evaluation) is not None:
+                    num_evaluated += 1
+                    num_solved += evaluation["resolved"]
 
             progress = (len(completed_rollouts), num_succeeded, num_failed)
             if progress != last_progress:
                 print(
                     f"AglRolloutManager: completed={len(completed_rollouts)}/{len(enqueued_rollouts)} "
-                    f"succeeded={num_succeeded} failed={num_failed}"
+                    f"succeeded={num_succeeded} failed={num_failed} "
+                    f"solved={num_solved}/{num_evaluated} retries={num_retries}"
                 )
                 last_progress = progress
 

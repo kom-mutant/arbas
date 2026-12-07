@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
+from unittest.mock import Mock
 
 import pytest
 
@@ -30,6 +32,19 @@ class _FakeDocker:
             self.existing.add(argv[2])
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"Unexpected command: {argv}")
+
+
+def _mock_docker(monkeypatch, execute):
+    def popen(argv, **kwargs):
+        completed = execute(argv, **kwargs)
+        process = Mock()
+        process.returncode = completed.returncode
+        process.poll.return_value = completed.returncode
+        process.communicate.return_value = (completed.stdout, completed.stderr)
+        return nullcontext(process)
+
+    monkeypatch.setattr(pull_images.subprocess, "run", execute)
+    monkeypatch.setattr(pull_images.subprocess, "Popen", popen)
 
 
 def test_image_limit_selects_the_same_distinct_instances_as_training() -> None:
@@ -83,7 +98,7 @@ def test_list_images_from_experiment(tmp_path, monkeypatch, capsys, trainer, exp
 
 def test_docker_calls_scrub_api_keys(monkeypatch) -> None:
     fake = _FakeDocker()
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
     monkeypatch.setenv("POLZA_API_KEY", "polza-secret")
     monkeypatch.setenv("CUSTOM_API_KEY", "custom-secret")
@@ -103,7 +118,7 @@ def test_docker_calls_scrub_api_keys(monkeypatch) -> None:
 
 def test_image_exists_uses_docker_image_inspect(monkeypatch) -> None:
     fake = _FakeDocker({"repo/present"})
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
 
     assert pull_images.image_exists("repo/present") is True
     assert pull_images.image_exists("repo/missing") is False
@@ -115,7 +130,7 @@ def test_image_exists_uses_docker_image_inspect(monkeypatch) -> None:
 
 def test_prepare_one_skips_pull_when_base_image_already_exists(monkeypatch) -> None:
     fake = _FakeDocker({"repo/image"})
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
 
     result = pull_images.prepare_one("repo/image", pull_missing=True)
 
@@ -125,7 +140,7 @@ def test_prepare_one_skips_pull_when_base_image_already_exists(monkeypatch) -> N
 
 def test_prepare_one_pulls_missing_base_image_when_allowed(monkeypatch) -> None:
     fake = _FakeDocker()
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
 
     result = pull_images.prepare_one("repo/image", pull_missing=True)
 
@@ -138,7 +153,7 @@ def test_prepare_one_pulls_missing_base_image_when_allowed(monkeypatch) -> None:
 
 def test_prepare_one_can_require_preloaded_base_image(monkeypatch) -> None:
     fake = _FakeDocker()
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
 
     result = pull_images.prepare_one("repo/image", pull_missing=False)
 
@@ -149,7 +164,7 @@ def test_prepare_one_can_require_preloaded_base_image(monkeypatch) -> None:
 
 def test_prepare_one_reports_docker_pull_error(monkeypatch) -> None:
     fake = _FakeDocker(pull_error="pull access denied")
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
 
     result = pull_images.prepare_one("repo/image", pull_missing=True)
 
@@ -158,7 +173,7 @@ def test_prepare_one_reports_docker_pull_error(monkeypatch) -> None:
 
 def test_prepare_images_and_main_pull_unique_images_and_fail_on_error(monkeypatch, capsys) -> None:
     fake = _FakeDocker({"repo/a"})
-    monkeypatch.setattr(pull_images.subprocess, "run", fake)
+    _mock_docker(monkeypatch, fake)
 
     pull_images.prepare_images(["repo/a", "repo/b", "repo/a"])
     out = capsys.readouterr().out
@@ -167,7 +182,7 @@ def test_prepare_images_and_main_pull_unique_images_and_fail_on_error(monkeypatc
     assert "Prepared 2 SWE-smith images." in out
     assert [c for c in fake.calls if c[1] == "pull"] == [["docker", "pull", "repo/b"]]
 
-    monkeypatch.setattr(pull_images.subprocess, "run", _FakeDocker(pull_error=""))
+    _mock_docker(monkeypatch, _FakeDocker(pull_error=""))
     monkeypatch.setattr(sys, "argv", ["pull_images.py", "--image", "repo/missing"])
     with pytest.raises(SystemExit, match="Failed to prepare SWE-smith images: repo/missing"):
         pull_images.main()
@@ -198,7 +213,7 @@ def test_cached_image_pulls_distinct_images_in_parallel(tmp_path, monkeypatch) -
                 return b""
         pytest.fail(f"Unexpected Docker command: {argv}")
 
-    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    _mock_docker(monkeypatch, docker)
     monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
     monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
 
@@ -247,7 +262,7 @@ def test_cached_image_use_lock_prevents_eviction_while_lru_evicts_unused(tmp_pat
                 return subprocess.CompletedProcess(argv, 0)
         pytest.fail(f"Unexpected Docker command: {argv}")
 
-    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    _mock_docker(monkeypatch, docker)
     monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
     monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
 
@@ -315,7 +330,7 @@ def test_prefetch_images_skips_cleanly_when_active_images_fill_cache(tmp_path, m
                 return subprocess.CompletedProcess(argv, 0)
         pytest.fail(f"Unexpected Docker command: {argv}")
 
-    monkeypatch.setattr(pull_images.subprocess, "run", docker)
+    _mock_docker(monkeypatch, docker)
     monkeypatch.setattr(pull_images.subprocess, "check_output", docker)
     monkeypatch.setenv("SLURM_CACHE_DIR", str(tmp_path))
 
@@ -330,3 +345,46 @@ def test_prefetch_images_skips_cleanly_when_active_images_fill_cache(tmp_path, m
     assert images == {"repo/active1", "repo/active2"}
     (index,) = tmp_path.glob("arbas-images-*/index.json")
     assert set(json.loads(index.read_text())) == {"repo/active1", "repo/active2"}
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_timed_out_or_cancelled_pull_stops_child_and_releases_image_lock(tmp_path, monkeypatch, cancelled):
+    import fcntl
+    import os
+    import threading
+
+    marker = tmp_path / "pid"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\nif [ "$1" = image ]; then exit 1; fi\nprintf "%s" "$$" > "$ARBAS_TEST_PULL_PID"\nexec sleep 60\n'
+    )
+    docker.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("ARBAS_TEST_PULL_PID", str(marker))
+    cancel = threading.Event() if cancelled else None
+    monkeypatch.setattr(pull_images, "_PULL_TIMEOUT_S", 5 if cancelled else 0.4)
+    setter = threading.Timer(0.3, cancel.set) if cancel is not None else nullcontext()
+    if cancel is not None:
+        setter.start()
+    try:
+        result, handle = pull_images._prepare_cached_one(
+            "repo/slow",
+            tmp_path,
+            120,
+            pull_images._docker_env(),
+            required=(),
+            hold_pin=True,
+            best_effort=True,
+            cancel=cancel,
+        )
+    finally:
+        if cancel is not None:
+            setter.join(timeout=1)
+    assert handle is None
+    assert result.status == ("skipped" if cancelled else "failed")
+    assert ("cancelled" if cancelled else "timed out") in result.error
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+    lock, _ = pull_images._image_lock_paths(tmp_path, "repo/slow")
+    with lock.open("a+") as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)

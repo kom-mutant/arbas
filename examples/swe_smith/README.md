@@ -128,8 +128,7 @@ scancel --batch --signal=USR1 JOB_ID
 
 Перед большим запуском сверяйте на обоих пилотах ненулевой градиент, конечные
 log-probs, ноль разрывов траекторий, загрузку обновлённых весов в vLLM и следующий
-шаг после возобновления. В `episode_metrics` смотрите число назначений,
-решаемость, `usage/subagent/*` и `usage/judge/*`. Пилот даёт 16 попыток на режим.
+шаг после возобновления. Пилот даёт 16 попыток на режим.
 Для запуска с изменившимся конфигом укажите новый каталог эксперимента.
 Проверьте RAM в строках `.batch` и `.0` команды
 `sacct` по JobID пилота. `MaxRSS` показывает максимум по задачам шага.
@@ -139,25 +138,43 @@ log-probs, ноль разрывов траекторий, загрузку об
 sacct -j JOB_ID --format=JobID,State,ExitCode,AllocTRES,MaxRSS
 ```
 
+### Логи и метрики обучения
+
+- `*-controller.log` показывает подготовку задачи, делегирования, запуск оценки и итог `done:`. У каждой строки есть ID роллаута. Итог содержит статус, число ходов, токены обеих ролей и результаты F2P/P2P. Траектория с командами, выводом, отчётами и патчем лежит в `rollouts/` под тем же ID. Старые траектории удаляются при достижении лимита хранения.
+- В `.out` задания `completed` считает законченные роллауты, а `solved` показывает, сколько прошли тесты из числа оценённых. `retries` показывает количество повторов в текущем батче. `Batch outcomes` появляется после сбора батча, до обновления весов.
+- В W&B `quality/rollout_solve_rate` делит успешные попытки на валидно оценённые. `quality/task_solve_rate` делит задачи с хотя бы одним решением на все задачи батча. `quality/*_without_evaluation` показывает пробелы в покрытии. `quality/mean_f2p_pass_fraction` отражает долю прошедших F2P в среднем по попыткам. `training/reward` содержит обучающую награду с учётом штрафа.
+- `efficiency/` показывает входные и выходные токены политики и субагентов на запланированный роллаут, а также общий вход субагентов на шаг. В числитель входит полученная телеметрия повторов. `attempt_telemetry_coverage` показывает долю попыток, для которых пришла телеметрия воркера. `actual_usd_per_step` и `estimated_usd_per_step` разделяют стоимость по данным API и оценку по заданному тарифу. В `timing_s/` измеряется время этапов шага. `timing/worker_*` показывает среднее суммарное время воркеров на роллаут, включая повторы и параллельную работу.
+- `agentlightning.wandb_metrics` задаёт список метрик, которые тренер отправляет в W&B после шага. Полная диагностика сохраняется в выводе тренера.
+
 ## Полное обучение на Slurm
 
-Каждое задание запрашивает одну H200 и 112 GiB RAM. Два таких задания одного
+Каждое задание запрашивает одну H200 и 128 GiB RAM. Два таких задания одного
 пользователя одновременно помещаются только на разных нодах при лимите
 128 GiB на ноду. Отправляйте их без `--nodelist`, чтобы Slurm мог выбрать
 любую свободную ноду и при первом запуске, и после вытеснения.
 
 ```bash
-data_dir="$HOME/arbas-data/experiment"
+data_dir="$HOME/arbas-data/experiment-deepseek"
 mkdir -p outputs/slurm
 
-sbatch --job-name=arb-full examples/swe_smith/train.sbatch "$HOME/arbas-runs/arb-full" \
+sbatch --qos=brainlab-short --time=04:00:00 --job-name=hierarch-grpo examples/swe_smith/train.sbatch \
+  "$HOME/arbas-runs/hierarch-grpo-deepseek" hierarch-grpo \
   --data-dir "$data_dir" --config examples/swe_smith/training.yaml --agent-mode hierarchical
 
-sbatch --job-name=single-full examples/swe_smith/train.sbatch "$HOME/arbas-runs/single-full" \
+sbatch --qos=brainlab-short --time=04:00:00 --job-name=single-full examples/swe_smith/train.sbatch "$HOME/arbas-runs/single-full" \
   --data-dir "$data_dir" --config examples/swe_smith/training.yaml --agent-mode single
 ```
 
-Эти задания используют `brainlab-batch` с лимитом 72 часа. Храните каталоги
+В полном hierarchical-профиле работают 16 воркеров с DeepSeek через VPS.
+`max_train_instances: null` загружает весь train split из проверенного manifest.
+Профиль `experiment-deepseek` использует набор запуска 11705 с исключениями
+из `sources.json`. При 1 899 задачах veRL формирует 237 полных батчей по 8
+и пропускает последний неполный батч.
+У запуска в новом каталоге будет собственный ID W&B. Первые два чекпойнта
+этого же запуска позволяют сверить слияние траекторий, награды, расход API
+и память. Для возобновления повторите исходную команду с тем же каталогом.
+
+В примерах указан `brainlab-short` с лимитом 4 часа. Храните каталоги
 запусков в `$HOME`, чтобы они были доступны на обеих нодах. Пути к данным, лимит
 воркеров и локальные ресурсы Ray можно менять при неизменном содержимом
 датасета и параметрах обучения.
@@ -184,11 +201,66 @@ sbatch --job-name=single-full examples/swe_smith/train.sbatch "$HOME/arbas-runs/
   cgroup Slurm. Действие флагов Docker `--memory`, `--cpus` и `--pids-limit`
   в этой схеме не гарантируется. `train.sbatch` задаёт по одному потоку для
   OpenMP и BLAS и отключает параллелизм токенизаторов.
-- По умолчанию работают до восьми песочниц по 1 CPU и 6 GiB RAM.
-  `AGL_MAX_LOCAL_JOBS` переопределяет число локальных воркеров.
+- Полный профиль запускает до 16 воркеров. Песочница запрашивает 1 CPU
+  и 6 GiB RAM. После снятия патча рабочий контейнер закрывается, затем evaluator
+  применяет этот патч в свежем контейнере с Python и зависимостями из образа.
+  `AGL_MAX_LOCAL_JOBS` переопределяет число воркеров.
+- Для памяти смотрите cgroup всей джобы. Путь можно найти по `/proc/<PID тренера>/cgroup`
+  и подняться до родителя, охватывающего все шаги джобы. Читайте `memory.current`,
+  `anon` и `inactive_file` в `memory.stat`, `memory.pressure` и прирост
+  `oom_kill` в `memory.events`. Читайте `memory.max` как есть. Если он равен
+  `max`, проверьте ограничение родительской cgroup.
 - Для офлайн-тестов SunPy песочница обновляет таблицу leap seconds Astropy
   из зафиксированной [таблицы IERS](https://hpiers.obspm.fr/eoppc/bul/bulc/Leap_Second.dat).
   Версия из бюллетеня 72 действительна до 28 июня 2027 года.
+
+### Сравнение лимитов вывода DeepSeek
+
+Команда ниже отправляет два платных запроса. После первых чекпойнтов выберите
+`.json.gz` эпизода с содержательным поручением `fix`. Оба запроса используют
+одинаковую сохранённую историю до вызова инструмента и текущие настройки
+модели. Инструменты из ответа не исполняются.
+
+```bash
+.venv/bin/python - /path/to/episode.json.gz <<'PY_COMPARE'
+import gzip
+import json
+import os
+import sys
+from pathlib import Path
+
+from openai import OpenAI
+
+from examples.swe_smith.hierarchical.agents import _WORKER_TOOLS, _tool_schema
+from examples.swe_smith.hierarchical.config import AgentSettings, resolve_worker_api_keys
+from examples.swe_smith.train_smith_agent import build_agent_config
+
+with gzip.open(sys.argv[1], "rt") as file:
+    episode = json.load(file)
+assignment = next(a for a in episode["assignments"] if a["profile"] == "fix" and any(
+    message.get("tool_calls") for message in a["messages"]
+))
+history = assignment["messages"]
+end = next(i for i, message in enumerate(history) if message.get("tool_calls"))
+settings = AgentSettings.model_validate_json(build_agent_config(Path("examples/swe_smith/training.yaml")))
+key, _ = resolve_worker_api_keys(settings, os.environ)
+tools = [_tool_schema(name, *spec) for name, spec in _WORKER_TOOLS.items()]
+with OpenAI(base_url=settings.subagent.base_url, api_key=key, max_retries=0) as client:
+    request = settings.subagent.request_kwargs(base_url=str(client.base_url))
+    for limit in (4096, 8192):
+        request["max_tokens"] = limit
+        response = client.chat.completions.create(messages=history[:end], tools=tools, **request)
+        choice = response.choices[0]
+        print(limit, getattr(response, "provider", None), choice.finish_reason)
+        print(response.usage.model_dump_json() if response.usage is not None else None)
+        for call in choice.message.tool_calls or ():
+            print(call.function.name, _WORKER_TOOLS[call.function.name][0].model_validate_json(call.function.arguments))
+PY_COMPARE
+```
+
+Сверьте `finish_reason`, полноту аргументов, пригодность выбранных команд
+и стоимость. Одной пары достаточно, чтобы увидеть конкретное усечение.
+Влияние лимита на решаемость требует сравнения на нескольких задачах.
 
 ## Оценка на 500 задачах Verified
 

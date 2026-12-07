@@ -526,7 +526,8 @@ def test_local_train_owns_controller_and_cleans_up_containers(tmp_path, monkeypa
     monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-local-key")
     separate_judge_cfg = tmp_path / "separate-judge.yaml"
     separate_judge_cfg.write_text(
-        f"base: {config}\nagents:\n  judge:\n    base_url: https://judge.example.invalid/v1\n",
+        f"base: {config}\nagents:\n  oracle:\n    models: [test/subagent]\n"
+        "  judge:\n    base_url: https://judge.example.invalid/v1\n",
         encoding="utf-8",
     )
     monkeypatch.delenv("JUDGE_API_KEY", raising=False)

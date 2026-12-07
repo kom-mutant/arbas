@@ -23,6 +23,7 @@ from agentlightning.hooks import RolloutHooks
 from .experiment import distinct_images, experiment_images, load_dataset, load_experiment_config
 
 EXAMPLE_DIR = Path(__file__).resolve().parent
+_PULL_TIMEOUT_S = 1200
 
 
 def prepare_images(
@@ -76,15 +77,53 @@ def image_exists(image: str) -> bool:
     return subprocess.run(["docker", "image", "inspect", image], capture_output=True, env=_docker_env()).returncode == 0
 
 
-def prepare_one(image: str, *, pull_missing: bool) -> ImageResult:
+def prepare_one(image: str, *, pull_missing: bool, cancel: threading.Event | None = None) -> ImageResult:
+    if cancel is not None and cancel.is_set():
+        return ImageResult(image, "skipped", "prefetch cancelled")
     if image_exists(image):
         return ImageResult(image, "exists")
     if not pull_missing:
         return ImageResult(image, "failed", "image is not loaded in the active Docker daemon; pass --pull-missing")
-    pulled = subprocess.run(["docker", "pull", image], capture_output=True, text=True, env=_docker_env())
-    if pulled.returncode != 0:
-        return ImageResult(image, "failed", (pulled.stderr or pulled.stdout).strip())
-    return ImageResult(image, "pulled")
+    started = time.monotonic()
+    print(f"Pulling {image}", flush=True)
+    command = ["docker", "pull", image]
+    error = None
+    status = "failed"
+    try:
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_docker_env()
+        ) as pull:
+            try:
+                while True:
+                    remaining = _PULL_TIMEOUT_S - (time.monotonic() - started)
+                    if remaining <= 0:
+                        error = f"pull timed out after {_PULL_TIMEOUT_S}s"
+                        break
+                    if cancel is not None and cancel.is_set():
+                        status, error = "skipped", "prefetch cancelled"
+                        break
+                    try:
+                        stdout, stderr = pull.communicate(
+                            timeout=min(remaining, 1) if cancel is not None else remaining
+                        )
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if pull.returncode:
+                        error = (stderr or stdout).strip()[-2000:] or f"docker pull exited with {pull.returncode}"
+                    else:
+                        status = "pulled"
+                    break
+            finally:
+                if pull.poll() is None:
+                    pull.kill()
+                    pull.communicate()
+    except (OSError, KeyboardInterrupt) as exc:
+        error = str(exc) or type(exc).__name__
+        if isinstance(exc, KeyboardInterrupt):
+            print(f"Pull cancelled {image} ({time.monotonic() - started:.1f}s)", flush=True)
+            raise
+    print(f"Pull {status} {image} ({time.monotonic() - started:.1f}s)" + (f": {error}" if error else ""), flush=True)
+    return ImageResult(image, status, error)
 
 
 def _cache_dir(env: dict[str, str]) -> Path:
@@ -127,6 +166,7 @@ def _prepare_cached_one(
     required: set[str] | tuple[()],
     hold_pin: bool,
     best_effort: bool,
+    cancel: threading.Event | None = None,
 ) -> tuple[ImageResult, IO[str] | None]:
     pull_path, use_path = _image_lock_paths(cache, image)
     index = cache / "index.json"
@@ -134,9 +174,17 @@ def _prepare_cached_one(
     use_handle: IO[str] | None = None
 
     with pull_path.open("a+") as pull_lock:
-        fcntl.flock(pull_lock, fcntl.LOCK_EX)
-        result = prepare_one(image, pull_missing=True)
-        if result.status == "failed":
+        if cancel is None:
+            fcntl.flock(pull_lock, fcntl.LOCK_EX)
+        else:
+            while not cancel.is_set():
+                try:
+                    fcntl.flock(pull_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    cancel.wait(0.2)
+        result = prepare_one(image, pull_missing=True, cancel=cancel)
+        if result.status in {"failed", "skipped"}:
             if best_effort:
                 return result, None
             raise RuntimeError(f"Cannot prepare {image}: {result.error}")
@@ -200,8 +248,6 @@ def _prepare_cached_one(
                             use_handle = None
                         return ImageResult(image, "skipped", reason), None
                     raise RuntimeError(reason)
-                if result.status == "pulled":
-                    print(f"PULLED {image}", flush=True)
             return result, use_handle
         except BaseException:
             if use_handle is not None:
@@ -209,7 +255,9 @@ def _prepare_cached_one(
             raise
 
 
-def prefetch_images(images: Sequence[str], *, cache_bytes: int = 0, max_workers: int = 2) -> list[ImageResult]:
+def prefetch_images(
+    images: Sequence[str], *, cache_bytes: int = 0, max_workers: int = 2, cancel: threading.Event | None = None
+) -> list[ImageResult]:
     """Best-effort parallel background prefetch that never fails or evicts active images."""
     unique = list(dict.fromkeys(str(image) for image in images if image))
     if not unique:
@@ -217,7 +265,7 @@ def prefetch_images(images: Sequence[str], *, cache_bytes: int = 0, max_workers:
     workers = max(1, min(max_workers, len(unique)))
     if not cache_bytes:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(lambda image: prepare_one(image, pull_missing=True), unique))
+            return list(pool.map(lambda image: prepare_one(image, pull_missing=True, cancel=cancel), unique))
     env = _docker_env()
     cache = _cache_dir(env)
     required = set(unique)
@@ -232,6 +280,7 @@ def prefetch_images(images: Sequence[str], *, cache_bytes: int = 0, max_workers:
                     required=required,
                     hold_pin=False,
                     best_effort=True,
+                    cancel=cancel,
                 )[0],
                 unique,
             )
@@ -258,7 +307,7 @@ class ImagePrefetchHook(RolloutHooks):
         self.next_workers = max(1, next_workers)
         self._lock = threading.Lock()
         self._generation = 0
-        self._closed = False
+        self._closed = threading.Event()
         self._coordinator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arbas-image-prefetch")
         self._active_future: Future[tuple[list[ImageResult], list[ImageResult]]] | None = None
 
@@ -273,15 +322,13 @@ class ImagePrefetchHook(RolloutHooks):
         if not current_images and not next_images:
             return
         with self._lock:
-            if self._closed:
+            if self._closed.is_set():
                 return
             self._generation += 1
             generation = self._generation
             if self._active_future is not None:
                 self._active_future.cancel()
-            self._active_future = self._coordinator.submit(
-                self._prefetch_step, generation, current_images, next_images
-            )
+            self._active_future = self._coordinator.submit(self._prefetch_step, generation, current_images, next_images)
 
     def _prefetch_step(
         self, generation: int, current_images: list[str], next_images: list[str]
@@ -290,17 +337,17 @@ class ImagePrefetchHook(RolloutHooks):
         next_results: list[ImageResult] = []
         if current_images and self._is_current(generation):
             current_results = prefetch_images(
-                current_images, cache_bytes=self.cache_bytes, max_workers=self.current_workers
+                current_images, cache_bytes=self.cache_bytes, max_workers=self.current_workers, cancel=self._closed
             )
         if next_images and self._is_current(generation):
             next_results = prefetch_images(
-                next_images, cache_bytes=self.cache_bytes, max_workers=self.next_workers
+                next_images, cache_bytes=self.cache_bytes, max_workers=self.next_workers, cancel=self._closed
             )
         return current_results, next_results
 
     def _is_current(self, generation: int) -> bool:
         with self._lock:
-            return not self._closed and generation == self._generation
+            return not self._closed.is_set() and generation == self._generation
 
     def wait_idle(self, timeout: float | None = None) -> tuple[list[ImageResult], list[ImageResult]] | None:
         with self._lock:
@@ -311,7 +358,7 @@ class ImagePrefetchHook(RolloutHooks):
 
     def on_shutdown(self) -> None:
         with self._lock:
-            self._closed = True
+            self._closed.set()
             self._generation += 1
             if self._active_future is not None:
                 self._active_future.cancel()

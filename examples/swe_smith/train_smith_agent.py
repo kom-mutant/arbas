@@ -56,6 +56,21 @@ def build_agent_config(config_path: Path | DictConfig, config_overrides: Sequenc
         and OmegaConf.select(experiment, "actor_rollout_ref.rollout.name") == "vllm"
         and not OmegaConf.select(experiment, "actor_rollout_ref.rollout.engine_kwargs.vllm.chat_template")
     )
+    if settings.orchestrator.preserve_token_history:
+        settings.orchestrator.trajectory_max_response_length = int(
+            OmegaConf.select(
+                experiment,
+                "agentlightning.trace_aggregator.trajectory_max_response_length",
+                default=experiment.data.max_response_length,
+            )
+        )
+        settings.orchestrator.trajectory_max_total_length = int(
+            OmegaConf.select(
+                experiment,
+                "agentlightning.trace_aggregator.trajectory_max_total_length",
+                default=experiment.actor_rollout_ref.rollout.max_model_len,
+            )
+        )
     return settings.model_dump_json()
 
 

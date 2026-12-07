@@ -7,6 +7,8 @@ import sys
 import types
 from contextlib import nullcontext
 from pathlib import Path
+from typing import ClassVar
+from unittest.mock import Mock
 
 import numpy as np
 from omegaconf import OmegaConf
@@ -57,8 +59,8 @@ class _RecordingHook(RolloutHooks):
 
 def _import_trainer_module(monkeypatch):
     class _DummyRayPPOTrainer:
-        saved_loader_states: list[dict[str, int]] = []
-        saved_dirs: list[str] = []
+        saved_loader_states: ClassVar[list[dict[str, int]]] = []
+        saved_dirs: ClassVar[list[str]] = []
 
         def _save_checkpoint(self) -> None:
             self.saved_dirs.append(self.config.trainer.default_local_dir)
@@ -74,6 +76,15 @@ def _import_trainer_module(monkeypatch):
 
         def _load_checkpoint(self) -> None:
             return None
+
+    if importlib.util.find_spec("verl") is not None:
+        trainer_module = importlib.import_module("agentlightning.verl.trainer")
+        base = trainer_module.RayPPOTrainer
+        monkeypatch.setattr(base, "_save_checkpoint", _DummyRayPPOTrainer._save_checkpoint)
+        monkeypatch.setattr(base, "_load_checkpoint", _DummyRayPPOTrainer._load_checkpoint)
+        monkeypatch.setattr(base, "saved_loader_states", [], raising=False)
+        monkeypatch.setattr(base, "saved_dirs", [], raising=False)
+        return trainer_module, base
 
     def pkg(name: str) -> types.ModuleType:
         mod = types.ModuleType(name)
@@ -91,7 +102,7 @@ def _import_trainer_module(monkeypatch):
     ray_trainer_mod.compute_advantage = lambda *a, **kw: None
     ray_trainer_mod.compute_response_mask = lambda *a, **kw: None
     core_algos_mod = types.ModuleType("verl.trainer.ppo.core_algos")
-    core_algos_mod.register_policy_loss = lambda _name: (lambda fn: fn)
+    core_algos_mod.register_policy_loss = lambda _name: lambda fn: fn
     metric_mod = types.ModuleType("verl.trainer.ppo.metric_utils")
     metric_mod.compute_data_metrics = lambda *a, **kw: {}
     metric_mod.compute_throughout_metrics = lambda *a, **kw: {}
@@ -146,7 +157,9 @@ def _import_trainer_module(monkeypatch):
     return importlib.import_module("agentlightning.verl.trainer"), _DummyRayPPOTrainer
 
 
-def _make_trainer(trainer_cls, batches: list[dict[str, object]], hook: RolloutHooks, tmp_path: Path, retention: int = 1):
+def _make_trainer(
+    trainer_cls, batches: list[dict[str, object]], hook: RolloutHooks, tmp_path: Path, retention: int = 1
+):
     trainer = object.__new__(trainer_cls)
     trainer.is_async = False
     trainer.epoch = 1
@@ -176,13 +189,28 @@ def _make_trainer(trainer_cls, batches: list[dict[str, object]], hook: RolloutHo
     return trainer
 
 
+def test_wandb_step_keeps_only_dashboard_metrics_without_filtering_console(monkeypatch) -> None:
+    trainer_module, _ = _import_trainer_module(monkeypatch)
+    tracking = Mock()
+    wandb = Mock()
+    tracking.logger = {"console": object(), "wandb": wandb}
+    data = {"quality/rollout_solve_rate": 0.5, "actor/grad_norm": 1.2, "rollout_corr/diagnostic": 0.9}
+
+    trainer_module._log_step_metrics(tracking, data, 4, wandb_metrics=["quality/*", "actor/grad_norm"])
+
+    tracking.log.assert_called_once_with(data=data, step=4, backend={"console"})
+    wandb.log.assert_called_once_with(
+        data={"quality/rollout_solve_rate": 0.5, "actor/grad_norm": 1.2}, step=4, commit=True
+    )
+
+
 def test_image_prefetch_hook_runs_current_then_next_and_shuts_down(monkeypatch) -> None:
     monkeypatch.setenv("ARBAS_IMAGE_CACHE_GIB", "120")
     hook = load_hooks("examples.swe_smith.pull_images:ImagePrefetchHook")
 
     calls: list[tuple[list[str], int, int]] = []
 
-    def fake_prefetch(images, *, cache_bytes=0, max_workers=2):
+    def fake_prefetch(images, *, cache_bytes=0, max_workers=2, cancel=None):
         calls.append((list(images), cache_bytes, max_workers))
         return []
 
@@ -260,7 +288,9 @@ def test_trainer_lookahead_prefetch_preserves_sequence_and_checkpoint_resume(mon
     resumed_loader = _FakeStatefulDataLoader(batches)
     resumed_loader.load_state_dict(step1_disk_state)
     resumed_hook = _RecordingHook()
-    resumed = _make_trainer(trainer_mod.AgentLightningRayPPOTrainer, batches, resumed_hook, tmp_path / "resumed", retention=1)
+    resumed = _make_trainer(
+        trainer_mod.AgentLightningRayPPOTrainer, batches, resumed_hook, tmp_path / "resumed", retention=1
+    )
     resumed.train_dataloader = resumed_loader
     resumed.global_steps = 1
     resumed._prefetched_batch = ({"image_name": ["stale"]}, 99)
@@ -272,7 +302,9 @@ def test_trainer_lookahead_prefetch_preserves_sequence_and_checkpoint_resume(mon
 
     resumed_e2_loader = _FakeStatefulDataLoader(batches)
     resumed_e2_loader.load_state_dict(step3_disk_state)
-    resumed_e2 = _make_trainer(trainer_mod.AgentLightningRayPPOTrainer, batches, _RecordingHook(), tmp_path / "resumed-e2", retention=1)
+    resumed_e2 = _make_trainer(
+        trainer_mod.AgentLightningRayPPOTrainer, batches, _RecordingHook(), tmp_path / "resumed-e2", retention=1
+    )
     resumed_e2.train_dataloader = resumed_e2_loader
     resumed_e2.epoch = 1
     resumed_e2.global_steps = 4
@@ -280,7 +312,9 @@ def test_trainer_lookahead_prefetch_preserves_sequence_and_checkpoint_resume(mon
     assert resumed_e2.epoch == 2
 
     # Also verify non-retention checkpoint_retention=0 path preserves pre-peek dataloader state_dict.
-    plain_trainer = _make_trainer(trainer_mod.AgentLightningRayPPOTrainer, batches, _RecordingHook(), tmp_path / "plain", retention=0)
+    plain_trainer = _make_trainer(
+        trainer_mod.AgentLightningRayPPOTrainer, batches, _RecordingHook(), tmp_path / "plain", retention=0
+    )
     plain_trainer.global_steps = 1
     assert plain_trainer._next_train_batch_dict_for_rollout()["image_name"] == ["img/0"]
     assert plain_trainer.train_dataloader.state_dict() == {"next_idx": 2}
@@ -297,7 +331,9 @@ def test_build_config_wires_prefetch_hook_only_for_local_cached_runs(monkeypatch
         base_cfg.pop("hydra", None)
         base_cfg.trainer = OmegaConf.create({"experiment_name": "default"})
         monkeypatch.setattr(train_smith_agent, "initialize_config_dir", lambda **_: nullcontext())
-        monkeypatch.setattr(train_smith_agent, "compose", lambda **_: OmegaConf.create(OmegaConf.to_container(base_cfg)))
+        monkeypatch.setattr(
+            train_smith_agent, "compose", lambda **_: OmegaConf.create(OmegaConf.to_container(base_cfg))
+        )
 
     monkeypatch.delenv("ARBAS_PREFETCH_LOCAL_IMAGES", raising=False)
     monkeypatch.delenv("ARBAS_IMAGE_CACHE_GIB", raising=False)

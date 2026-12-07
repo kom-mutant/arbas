@@ -52,6 +52,9 @@ class TokenUsage(BaseModel):
     max_prompt_tokens: int = 0
     cost_usd: float = 0.0
     cost_estimated: bool = False
+    actual_cost_usd: float | None = None
+    estimated_cost_usd: float | None = None
+    cached_tokens: int | None = None
 
     def add(self, usage: Any, price: tuple[float, float] | None = None) -> None:
         if usage is not None:
@@ -63,10 +66,16 @@ class TokenUsage(BaseModel):
             self.total_tokens += total
             self.max_prompt_tokens = max(self.max_prompt_tokens, prompt)
             if (cost := getattr(usage, "cost", None)) is not None:
+                self.actual_cost_usd = (self.actual_cost_usd or 0.0) + float(cost)
                 self.cost_usd += float(cost)
             elif price is not None:
-                self.cost_usd += (prompt * price[0] + completion * price[1]) / 1_000_000
+                estimated = (prompt * price[0] + completion * price[1]) / 1_000_000
+                self.estimated_cost_usd = (self.estimated_cost_usd or 0.0) + estimated
+                self.cost_usd += estimated
                 self.cost_estimated = True
+            details = getattr(usage, "prompt_tokens_details", None)
+            if (cached := getattr(details, "cached_tokens", None)) is not None:
+                self.cached_tokens = (self.cached_tokens or 0) + cached
 
 
 class Judgment(BaseModel):
@@ -79,6 +88,12 @@ class Judgment(BaseModel):
     latency_s: float | None = None
 
 
+class ModelCall(BaseModel):
+    provider: str | None = None
+    finish_reason: str
+    usage: TokenUsage
+
+
 class AgentRunResult(BaseModel):
     agent_name: str
     model: str
@@ -89,6 +104,7 @@ class AgentRunResult(BaseModel):
     steps_taken: int = 0
     duration_s: float = 0.0
     usage: TokenUsage = Field(default_factory=TokenUsage)
+    model_calls: list[ModelCall] = Field(default_factory=list)
     tool_errors: dict[str, int] = Field(default_factory=dict)
     messages: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -116,6 +132,8 @@ class SwarmResult(BaseModel):
 
 
 class AssignTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     profile: Profile = Field(description="Worker role: research, fix, or verify.")
     prompt: str = Field(
         min_length=1,

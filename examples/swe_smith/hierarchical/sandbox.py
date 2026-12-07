@@ -7,18 +7,21 @@ The agent runs on the host; ``ContainerSandbox`` starts a stock SWE-smith image 
 from __future__ import annotations
 
 import json
-import re
+import logging
 import shlex
 import subprocess
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 
 from ..pull_images import cached_image
 from .config import normalize_memory_limit
 
 RUN_LABEL = "arbas.run"
 TESTBED = "/testbed"
+log = logging.getLogger(__name__)
 
 _CONTAINER_GIT_DIR = "/tmp/.arbas-base.git"
 _CMD_ENV = {
@@ -33,6 +36,7 @@ _PROTECTED_NAMES = frozenset(
     {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py", "usercustomize.py"}
 )
 _ARTIFACT_IGNORES = (
+    ".venv/",
     "__pycache__/",
     "*.py[cod]",
     ".pytest_cache/",
@@ -53,13 +57,17 @@ _EXEC_HOST_MARGIN_SECONDS = 15
 _REAPER_STOP_TIMEOUT_SECONDS = 30
 _EXIT_TIMEOUT = 124
 _EXIT_SIGKILL = 137
-_PYTEST_FINISHED = "ARBas: pytest finished"
+_PYTEST_REPORT = "ARBAS_PYTEST_REPORT "
 _SEARCH_WORKSPACE = Path(__file__).with_name("search_workspace.py").read_text(encoding="utf-8")
 _ACTIVATE_VERIFIED_ENV = (
     "if [[ -d /opt/miniconda3/envs/testbed ]]; then\n"
     "    source /opt/miniconda3/bin/activate && conda activate testbed || exit $?\n"
     "fi\n"
 )
+
+
+class TaskSetupError(RuntimeError):
+    """A task cannot run with the branch, tests, or Python supplied by its image."""
 
 
 class ContainerSandbox:
@@ -184,21 +192,58 @@ class ContainerSandbox:
             command[:0] = ["env", f"GIT_INDEX_FILE={index}"]
         return self._run([*command, *args], timeout=timeout)
 
-    def _archive(self, rev: str, paths: list[str]) -> bytes:
+    def _archive(self, rev: str, paths: list[str], *, require_all: bool = False) -> bytes:
         if not paths:
             return b""
         listed = self._git("ls-tree", "-r", "-z", "--name-only", rev, "--", *paths)
         existing = [path for path in listed.decode().split("\0") if path]
+        if require_all and (missing := sorted(set(paths) - set(existing))):
+            raise TaskSetupError(f"Tests missing in {rev}: {', '.join(missing)}")
         return self._git("archive", "--format=tar", rev, "--", *existing) if existing else b""
 
     def setup(self, instance_id: str, test_nodes: list[str]) -> None:
         """Check out the task branch, set aside hidden tests in host RAM, and delete ``.git``."""
+        refs = self._git(
+            "for-each-ref", "--format=%(refname)", f"refs/heads/{instance_id}", f"refs/remotes/*/{instance_id}"
+        )
+        if not refs:
+            raise TaskSetupError(f"Task branch {instance_id} is missing")
         self._git("checkout", instance_id)
-        test_files = sorted({node.split("::", 1)[0] for node in test_nodes if node})
-        self._tests = self._archive("HEAD~1", test_files)
+        test_files = set()
+        if not test_nodes:
+            raise TaskSetupError("No test nodes supplied")
+        for node in test_nodes:
+            filename, separator, test = node.partition("::")
+            path = PurePosixPath(filename)
+            if (
+                not path.parts
+                or path.is_absolute()
+                or str(path) != filename
+                or ".." in path.parts
+                or filename.startswith("-")
+                or any(char in node for char in "\0\r\n")
+                or (separator and not test.strip())
+            ):
+                raise TaskSetupError(f"Invalid pytest node: {node!r}")
+            test_files.add(filename)
+        self._tests = self._archive("HEAD~1", sorted(test_files), require_all=True)
+        self._prepare_python()
         tracked = self._git("ls-files", "-z").decode().split("\0")
         self._configs = self._archive("HEAD", [path for path in tracked if path and _is_protected(path)])
         self._init_baseline()
+
+    def _prepare_python(self) -> None:
+        venv = f"{self.root}/.venv"
+        if self._exec(["test", "-d", venv], timeout=30).returncode == 0:
+            self.python = f"{venv}/bin/python"
+            self._shell_prefix = f"export PATH={shlex.quote(venv + '/bin')}:$PATH\n"
+        proc = self._exec(self._python_command("import pytest, sys; print(sys.executable)", self.root), timeout=30)
+        if proc.returncode:
+            output = (proc.stdout + proc.stderr).decode(errors="replace")
+            log.error("Image Python preflight: python=%s exit=%d tail=%s", self.python, proc.returncode, output[-2000:])
+            raise TaskSetupError(f"Cannot import pytest using {self.python} (exit {proc.returncode})")
+        self.python = proc.stdout.decode().splitlines()[-1]
+        log.info("Task Python: %s", self.python)
 
     def setup_verified(self, base_commit: str) -> None:
         """Initialize a worktree from the unpatched Verified instance image."""
@@ -384,58 +429,156 @@ class ContainerSandbox:
         ).decode(errors="replace")
         return stat, patch
 
+    def restore_tree(self, before: str, after: str) -> list[str]:
+        index = f"{self.git_dir}/arbas-restore.idx"
+        try:
+            self._git("read-tree", after, baseline=True, index=index, timeout=60)
+            self._git("read-tree", "--reset", "-u", before, baseline=True, index=index, timeout=60)
+        finally:
+            self._run(["rm", "-f", "--", index], timeout=60)
+        restored, files = self.snapshot_tree()
+        if restored != before:
+            raise RuntimeError("Read-only assignment rollback did not restore the source tree")
+        return files
+
+    def apply_patch(self, patch: str) -> None:
+        if patch:
+            self._run(
+                [
+                    "git",
+                    "--git-dir",
+                    self.git_dir,
+                    "--work-tree",
+                    self.root,
+                    "apply",
+                    "--binary",
+                    "--exclude=.venv",
+                    "--exclude=.venv/*",
+                    "-",
+                ],
+                stdin=patch.encode(),
+                timeout=60,
+            )
+
     def capture_patch(self) -> str:
         """Return ``git diff`` against the baseline commit, raising if Git fails."""
         self._git("add", "--intent-to-add", "--", *_PATCH_PATHS, baseline=True, timeout=60)
-        return self._git("-c", "core.fileMode=false", "diff", "HEAD", baseline=True, timeout=60).decode(
+        return self._git("-c", "core.fileMode=false", "diff", "--binary", "HEAD", baseline=True, timeout=60).decode(
             errors="replace"
         )
 
     def _restore_harness(self) -> None:
         names = [arg for name in sorted(_PROTECTED_NAMES) for arg in ("-name", name, "-o")]
-        self._run(["find", self.root, "-type", "f", "(", *names, "-name", "*.pth", ")", "-delete"], timeout=60)
+        self._run(
+            [
+                "find",
+                self.root,
+                "-path",
+                f"{self.root}/.venv",
+                "-prune",
+                "-o",
+                "(",
+                "-type",
+                "f",
+                "-o",
+                "-type",
+                "l",
+                ")",
+                "(",
+                *names,
+                "-name",
+                "*.pth",
+                ")",
+                "-exec",
+                "rm",
+                "-f",
+                "{}",
+                "+",
+            ],
+            timeout=60,
+        )
         for archive in (self._configs, self._tests):
             if archive:
                 self._run(["tar", "-xmf", "-", "-C", self.root], stdin=archive, timeout=60)
 
     def _xdist_flag(self) -> str:
         workers = int(self.cpus)
-        has_xdist = self.run_bash(f"{self.python} -I -B -c 'import xdist'", 30)[1] == 0
+        has_xdist = self.run_bash(f"{shlex.quote(self.python)} -I -B -c 'import xdist'", 30)[1] == 0
         # pytest.ini can use --dist even when only one CPU is available.
         return f"-n{workers if workers > 1 else 0}" if has_xdist else "-p no:xdist"
 
-    def evaluate(self, eval_meta: dict[str, Any], timeout: int, *, f2p_only: bool = True) -> Evaluation:
+    def evaluate(
+        self,
+        eval_meta: dict[str, Any],
+        timeout: int,
+        *,
+        f2p_only: bool = True,
+        baseline_collects: Callable[[], bool] | None = None,
+    ) -> Evaluation:
         fail_to_pass, pass_to_pass = select_eval_nodes(eval_meta, f2p_only=f2p_only)
         if not fail_to_pass:
             return Evaluation(False, "no FAIL_TO_PASS in eval meta", False, infrastructure_error=True)
+        rc, report, output = self._run_pytest(fail_to_pass + pass_to_pass, timeout)
+        collection_regression = False
+        if rc in (2, 4) and report is not None and baseline_collects is not None:
+            # A conftest import failure can stop pytest before any collection hook runs.
+            collection_regression = baseline_collects()
+        result = _grade(
+            report, rc, fail_to_pass, pass_to_pass, timeout, f2p_only, collection_regression=collection_regression
+        )
+        if result.infrastructure_error:
+            log.error("Evaluator: python=%s exit=%d pytest tail=%s", self.python, rc, output[-2000:])
+        return result
+
+    def collects_tests(self, nodes: list[str], timeout: int) -> bool:
+        rc, report, output = self._run_pytest(nodes, timeout, collect_only=True)
+        if rc != 0 or report is None:
+            log.error("Baseline collection: python=%s exit=%d pytest tail=%s", self.python, rc, output[-2000:])
+            return False
+        return True
+
+    def _run_pytest(
+        self, nodes: list[str], timeout: int, *, collect_only: bool = False
+    ) -> tuple[int, dict[str, Any] | None, str]:
         self._restore_harness()
         flags = self._xdist_flag()
+        if collect_only and flags.startswith("-n"):
+            flags = "-n0"
         command = [
             "exec", self.python, "-I", "-B", "-c", _PYTEST_RUNNER, self.root,
-            "--color=no", "-rA", "-p", "no:cacheprovider", *flags.split(),
+            "--color=no", "-p", "no:cacheprovider", *flags.split(),
         ]  # fmt: skip
+        if collect_only:
+            command.append("--collect-only")
         try:
             proc = self._exec(
-                [*self.shell, shlex.join(command)],
-                stdin=json.dumps(fail_to_pass + pass_to_pass).encode(),
+                [*self.shell, self._shell_prefix + shlex.join(command)],
+                stdin=json.dumps(nodes).encode(),
                 timeout=timeout,
             )
-        except subprocess.TimeoutExpired:
-            return _grade("", _EXIT_TIMEOUT, fail_to_pass, pass_to_pass, timeout, f2p_only)
-        output = (proc.stdout + proc.stderr).decode(errors="replace")
-        result = _grade(output, proc.returncode, fail_to_pass, pass_to_pass, timeout, f2p_only)
-        if not result.infrastructure_error and _PYTEST_FINISHED.encode() not in proc.stdout:
-            return Evaluation(False, f"pytest did not finish (exit {proc.returncode})", False, True)
-        return result
+        except subprocess.TimeoutExpired as exc:
+            output = ((exc.stdout or b"") + (exc.stderr or b"")).decode(errors="replace")
+            return _EXIT_TIMEOUT, None, output
+        stdout = proc.stdout.decode(errors="replace")
+        output, separator, encoded = stdout.rpartition("\n" + _PYTEST_REPORT)
+        report = None
+        if separator:
+            with suppress(json.JSONDecodeError):
+                report = json.loads(encoded.partition("\n")[0])
+        pytest_output = (output if report is not None else stdout) + proc.stderr.decode(errors="replace")
+        return proc.returncode, report, pytest_output
 
 
 # Passed via `python -I -B -c` because stock SWE-smith containers have no bind mounts or custom packages:
 # imports installed `pytest` before adding `/testbed` to `sys.path` so agent edits cannot shadow `pytest`.
-_PYTEST_RUNNER = """import json
+_PYTEST_RUNNER = (
+    f"REPORT_PREFIX = {_PYTEST_REPORT!r}\n"
+    + """import json
 import shlex
 import sys
 import pytest
 
+passed = {}
 sys.path.insert(0, sys.argv.pop(1))
 
 @pytest.hookimpl(optionalhook=True)
@@ -443,11 +586,18 @@ def pytest_xdist_setupnodes(specs):
     for spec in specs:
         spec.python = shlex.quote(sys.executable) + " -I -B"
 
+def pytest_runtest_logreport(report):
+    if report.when == "call" or not report.passed:
+        xfail = hasattr(report, "wasxfail")
+        successful = (report.passed and not xfail) or (report.skipped and xfail)
+        passed[report.nodeid] = passed.get(report.nodeid, True) and successful
+
 nodes = json.load(sys.stdin)
 exit_code = pytest.main([*sys.argv[1:], *nodes], plugins=[sys.modules[__name__]])
-print("ARBas: pytest finished", flush=True)
+print("\\n" + REPORT_PREFIX + json.dumps({"passed": passed}), flush=True)
 raise SystemExit(exit_code)
 """
+)
 
 # The worker owns the pipe. When it exits, even via SIGKILL, the script sees EOF and removes its container.
 _REAPER_SCRIPT = r"""
@@ -512,30 +662,27 @@ def render_observation(returncode: int, output: str, obs_cap: int) -> str:
     )
 
 
-def parse_test_statuses(test_output: str) -> dict[str, str]:
-    """Read pytest progress lines and short test summaries."""
-    status = r"PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS"
-    result_line = re.compile(
-        rf"(?:^|\s)(?P<summary_status>{status})\s+(?P<summary_test>\S+)"
-        rf"|(?P<progress_test>\S+)\s+(?P<progress_status>{status})(?:\s|$)"
-    )
-    plain_output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", test_output)
-    statuses: dict[str, str] = {}
-    for line in plain_output.splitlines():
-        if match := result_line.search(line):
-            test = match["summary_test"] or match["progress_test"]
-            statuses[test] = match["summary_status"] or match["progress_status"]
-    return statuses
-
-
 def select_eval_nodes(eval_meta: dict[str, Any], *, f2p_only: bool) -> tuple[list[str], list[str]]:
-    """Return ``(FAIL_TO_PASS, PASS_TO_PASS)``; ``f2p_only`` keeps only PASS_TO_PASS in FAIL_TO_PASS files."""
-    fail_to_pass = list(eval_meta.get("FAIL_TO_PASS", []))
-    pass_to_pass = list(eval_meta.get("PASS_TO_PASS", []))
+    """Return pytest selectors; in f2p_only mode keep regressions from the selected failure files."""
+
+    def normalize_node(node: str) -> str:
+        path, separator, selector = node.partition("::")
+        # SWE-smith can export a whole-file test with an empty pytest selector.
+        return path if separator and not selector else node
+
+    fail_to_pass = [normalize_node(node) for node in eval_meta.get("FAIL_TO_PASS", [])]
+    pass_to_pass = [normalize_node(node) for node in eval_meta.get("PASS_TO_PASS", [])]
     if f2p_only:
-        files = {node.split("::", 1)[0] for node in fail_to_pass}
-        pass_to_pass = [node for node in pass_to_pass if node.split("::", 1)[0] in files]
+        files = {node.partition("::")[0] for node in fail_to_pass}
+        pass_to_pass = [node for node in pass_to_pass if node.partition("::")[0] in files]
     return fail_to_pass, pass_to_pass
+
+
+class TestCounts(TypedDict):
+    f2p_passed: int
+    f2p_total: int
+    p2p_passed: int
+    p2p_total: int
 
 
 class Evaluation(NamedTuple):
@@ -545,27 +692,43 @@ class Evaluation(NamedTuple):
     reason: str
     timed_out: bool
     infrastructure_error: bool = False
+    test_counts: TestCounts | None = None
 
 
 def _grade(
-    output: str, rc: int, fail_to_pass: list[str], pass_to_pass: list[str], timeout: int, f2p_only: bool
+    report: dict[str, Any] | None,
+    rc: int,
+    fail_to_pass: list[str],
+    pass_to_pass: list[str],
+    timeout: int,
+    f2p_only: bool,
+    *,
+    collection_regression: bool,
 ) -> Evaluation:
     if rc == _EXIT_TIMEOUT:
         return Evaluation(False, f"EVAL TIMEOUT after {timeout}s", True, True)
-    statuses = parse_test_statuses(output)
-    if rc not in (0, 1):
-        # A broken source import can make a selected node uncollectable (exit 2 or 4).
-        collection_failed = rc in (2, 4) and any(
-            statuses.get(node.split("::", 1)[0]) == "ERROR" for node in fail_to_pass + pass_to_pass
-        )
-        if not collection_failed:
-            return Evaluation(False, f"pytest execution failed (exit {rc})", False, True)
-    f2p_pass = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in fail_to_pass)
-    p2p_ok = sum(statuses.get(test) in ("PASSED", "XFAIL") for test in pass_to_pass)
+    if report is None:
+        return Evaluation(False, f"pytest did not return test results (exit {rc})", False, True)
+    if rc not in (0, 1) and not collection_regression:
+        return Evaluation(False, f"pytest execution failed (exit {rc})", False, True)
+    statuses = report["passed"]
+    files: dict[str, bool] = {}
+    for node, passed in statuses.items():
+        path = node.partition("::")[0]
+        files[path] = files.get(path, True) and passed
+    f2p_pass = sum(statuses.get(test, files.get(test, False)) for test in fail_to_pass)
+    p2p_ok = sum(statuses.get(test, files.get(test, False)) for test in pass_to_pass)
     resolved = rc == 0 and f2p_pass == len(fail_to_pass) and p2p_ok == len(pass_to_pass)
     suffix = " (f2p_only)" if f2p_only else ""
     reason = f"FAIL_TO_PASS {f2p_pass}/{len(fail_to_pass)} passed, PASS_TO_PASS {p2p_ok}/{len(pass_to_pass)} ok{suffix}"
-    return Evaluation(resolved, reason, False)
+    return Evaluation(
+        resolved,
+        reason,
+        False,
+        test_counts=TestCounts(
+            f2p_passed=f2p_pass, f2p_total=len(fail_to_pass), p2p_passed=p2p_ok, p2p_total=len(pass_to_pass)
+        ),
+    )
 
 
 def _is_protected(path: str) -> bool:

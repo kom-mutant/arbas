@@ -15,6 +15,18 @@ class ModelSettings(BaseModel):
     temperature: float
     max_tokens: int
     reasoning: dict[str, Any] | None = None
+    max_price: dict[Literal["prompt", "completion"], float] | None = None
+
+    @field_validator("max_price")
+    @classmethod
+    def _check_max_price(
+        cls, value: dict[Literal["prompt", "completion"], float] | None
+    ) -> dict[Literal["prompt", "completion"], float] | None:
+        if value is not None:
+            for key, limit in value.items():
+                if not (limit > 0) or limit == float("inf"):
+                    raise ValueError(f"max_price[{key!r}] must be a finite positive number, got {limit}")
+        return value
 
     def request_kwargs(self, *, base_url: str) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -25,11 +37,14 @@ class ModelSettings(BaseModel):
         if self.reasoning is not None:
             params["extra_body"] = {"reasoning": self.reasoning}
         if is_openrouter(base_url):
-            params.setdefault("extra_body", {})["provider"] = {
+            provider: dict[str, Any] = {
                 "require_parameters": True,
                 "sort": "price",
                 "quantizations": ["bf16", "fp16", "fp8", "mxfp8", "unknown"],
             }
+            if self.max_price:
+                provider["max_price"] = dict(self.max_price)
+            params.setdefault("extra_body", {})["provider"] = provider
         return params
 
 

@@ -18,7 +18,7 @@ agents:
   single_max_turns: 20
   openrouter_prices:
     qwen/qwen3.7-flash: [0.03, 0.13]
-    deepseek/deepseek-v4.1-flash: [0.051, 0.203]
+    deepseek/deepseek-v4.1-flash-1017: [0.045, 0.27]
     minimax/minimax-m3.1-flash: [0.075, 0.30]
     google/gemma-4-26b-a4b-it: [0.048, 0.173]
   orchestrator:
@@ -31,7 +31,7 @@ agents:
   subagent:
     base_url: https://vm-863041.tail2a708c.ts.net/v1
     api_key_env: OPENROUTER_API_KEY
-    model: deepseek/deepseek-v4.1-flash
+    model: deepseek/deepseek-v4.1-flash-1017
     max_steps:
       research: 8
       fix: 8
@@ -39,6 +39,7 @@ agents:
     max_tokens: 8192
     temperature: 0.6
     reasoning: {effort: low}
+    max_price: {completion: 0.40}
 
   oracle:
     models: []

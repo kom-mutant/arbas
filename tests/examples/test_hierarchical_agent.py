@@ -1365,7 +1365,10 @@ def test_openrouter_subagent_and_judge_use_routing_without_configured_prices(
     assert "tools" in worker_client.requests[0]
     for request in worker_client.requests:
         assert "parallel_tool_calls" not in request
-        assert request["extra_body"] == {"provider": OPENROUTER_PROVIDER, "reasoning": {"effort": "low"}}
+        assert request["extra_body"] == {
+            "provider": {**OPENROUTER_PROVIDER, "max_price": {"completion": 0.4}},
+            "reasoning": {"effort": "low"},
+        }
 
     config.judge.reasoning = {"enabled": False}
     judge_client = Client([reply('{"score":1,"reason":"Checked"}')], base_url)
@@ -1401,11 +1404,11 @@ def test_openrouter_preflight_sends_runtime_parameters(monkeypatch, config_name)
 
     assert not settings.oracle.models and not settings.oracle.learn
     (request,) = requests
-    assert request["model"] == settings.subagent.model == "deepseek/deepseek-v4.1-flash"
+    assert request["model"] == settings.subagent.model == "deepseek/deepseek-v4.1-flash-1017"
     assert request["max_tokens"] == 8192
     assert request["temperature"] == settings.subagent.temperature
     assert request["reasoning"] == {"effort": "low"}
-    assert request["provider"] == OPENROUTER_PROVIDER
+    assert request["provider"] == {**OPENROUTER_PROVIDER, "max_price": {"completion": 0.40}}
     assert "parallel_tool_calls" not in request
     assert "response_format" not in request
 

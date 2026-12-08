@@ -230,6 +230,8 @@ def test_run_bash_executes_through_docker_exec_with_in_container_timeout(fake_ru
     env_flags = argv[4:name_at]
     assert env_flags[::2] == ["-e"] * (len(env_flags) // 2)
     assert "PAGER=cat" in env_flags
+    assert "OMP_NUM_THREADS=1" in env_flags
+    assert "MODIN_CPUS=2" in env_flags
     assert argv[name_at:] == [
         "agl-rollout-1-2",
         "timeout",

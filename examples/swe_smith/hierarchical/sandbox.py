@@ -31,6 +31,20 @@ _CMD_ENV = {
     "PIP_PROGRESS_BAR": "off",
     "TQDM_DISABLE": "1",
     "PYTHONDONTWRITEBYTECODE": "1",
+    # Docker `--cpus` limits CFS quota without hiding host CPUs from `os.cpu_count()` (e.g. 192 on H200 nodes);
+    # cap parallel runtimes inside containers (Modin/Ray, Dask, BLAS) to stay within Slurm's 4096-PID cgroup.
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+    "NUMEXPR_MAX_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "TOKENIZERS_PARALLELISM": "false",
+    "RAYON_NUM_THREADS": "1",
+    "GOMAXPROCS": "1",
+    "LOKY_MAX_CPU_COUNT": "1",
+    "MODIN_CPUS": "2",
+    "DASK_NUM_WORKERS": "2",
 }
 _PROTECTED_NAMES = frozenset(
     {"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py", "usercustomize.py"}

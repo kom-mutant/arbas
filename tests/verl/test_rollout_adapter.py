@@ -752,8 +752,8 @@ def test_qwen35_report_tokens_preserve_mask_and_logprobs(long_report):
         pytest.skip("Set ARBAS_QWEN35_TOKENIZER_JSON to the pinned tokenizer.json")
     from tokenizers import Tokenizer
 
-    from examples.swe_smith.hierarchical.agents import ORCHESTRATOR_TOOLS
-    from tests.examples.test_swe_run_workflow import _qwen35_template
+    from arbas.agents import ORCHESTRATOR_TOOLS
+    from tests.arbas.test_swe_run_workflow import _qwen35_template
 
     tokenizer = Tokenizer.from_file(tokenizer_path)
     template = _qwen35_template()

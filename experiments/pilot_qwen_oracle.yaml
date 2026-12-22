@@ -1,0 +1,22 @@
+base: training.yaml
+
+experiment:
+  name: swe-smith-2b-pilot-qwen-oracle
+
+data:
+  max_train_instances: 10
+  train_batch_size: 2
+  shuffle: false
+
+agents:
+  openrouter_prices:
+    qwen/qwen3.5-9b: [0.050, 0.073]
+    qwen/qwen3.5-27b: [0.195, 1.56]
+    qwen/qwen3.5-35b-a3b: [0.150, 1.00]
+  subagent:
+    model: qwen/qwen3.5-9b
+    max_price: {prompt: 0.195, completion: 1.56}
+  oracle:
+    models: [qwen/qwen3.5-9b, qwen/qwen3.5-27b, qwen/qwen3.5-35b-a3b]
+    learn: true
+    feedback: semantic

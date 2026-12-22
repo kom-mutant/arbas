@@ -15,7 +15,7 @@ from omegaconf import OmegaConf
 
 from agentlightning.hooks import RolloutHooks, load_hooks
 from agentlightning.verl.run_checkpoints import read_checkpoint_state
-from examples.swe_smith import pull_images, train_smith_agent
+from arbas.training import prefetch, train_smith_agent
 
 
 class _FakeStatefulDataLoader:
@@ -206,7 +206,7 @@ def test_wandb_step_keeps_only_dashboard_metrics_without_filtering_console(monke
 
 def test_image_prefetch_hook_runs_current_then_next_and_shuts_down(monkeypatch) -> None:
     monkeypatch.setenv("ARBAS_IMAGE_CACHE_GIB", "120")
-    hook = load_hooks("examples.swe_smith.pull_images:ImagePrefetchHook")
+    hook = load_hooks("arbas.training.prefetch:ImagePrefetchHook")
 
     calls: list[tuple[list[str], int, int]] = []
 
@@ -214,7 +214,7 @@ def test_image_prefetch_hook_runs_current_then_next_and_shuts_down(monkeypatch) 
         calls.append((list(images), cache_bytes, max_workers))
         return []
 
-    monkeypatch.setattr(pull_images, "prefetch_images", fake_prefetch)
+    monkeypatch.setattr(prefetch, "prefetch_images", fake_prefetch)
     try:
         hook.on_step_batches(
             {"image_name": np.array(["img/a", "img/b", "img/a"], dtype=object)},
@@ -226,7 +226,7 @@ def test_image_prefetch_hook_runs_current_then_next_and_shuts_down(monkeypatch) 
 
     assert calls == [
         (["img/a", "img/b"], 120 * 1024**3, 4),
-        (["img/c"], 120 * 1024**3, 2),
+        (["img/c"], 120 * 1024**3, 1),
     ]
 
 
@@ -324,7 +324,7 @@ def test_trainer_lookahead_prefetch_preserves_sequence_and_checkpoint_resume(mon
 
 
 def test_build_config_wires_prefetch_hook_only_for_local_cached_runs(monkeypatch) -> None:
-    cfg_path = train_smith_agent.EXAMPLE_DIR / "training.yaml"
+    cfg_path = train_smith_agent.CONFIG_DIR / "training.yaml"
     if importlib.util.find_spec("verl") is None:
         base_cfg = OmegaConf.load(Path(__file__).resolve().parents[2] / "agentlightning" / "verl" / "config.yaml")
         base_cfg.pop("defaults", None)
@@ -346,4 +346,4 @@ def test_build_config_wires_prefetch_hook_only_for_local_cached_runs(monkeypatch
 
     monkeypatch.setenv("ARBAS_IMAGE_CACHE_GIB", "120")
     configured = train_smith_agent.build_config(config_path=cfg_path)
-    assert configured.agentlightning.hooks == "examples.swe_smith.pull_images:ImagePrefetchHook"
+    assert configured.agentlightning.hooks == "arbas.training.prefetch:ImagePrefetchHook"

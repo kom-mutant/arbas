@@ -248,4 +248,3 @@ examples/**/subset*.jsonl
 examples/**/verified_*.jsonl
 
 # SWE-smith rollout stats
-examples/swe_smith/rollout_stats.json

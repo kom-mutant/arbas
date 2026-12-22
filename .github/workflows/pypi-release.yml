@@ -57,7 +57,7 @@ jobs:
           tests/server
           tests/controller
           tests/test_package.py
-          tests/examples/test_swe_smith_images.py
+          tests/arbas/test_swe_smith_images.py
 
       - name: Build package
         run: uv build --no-sources

@@ -1,5 +1,7 @@
 # Coding Agent
 
+This page describes the upstream Kubernetes example. For the local ARBAS Docker and Slurm workflow, see the [training guide](arbas/TRAINING.md).
+
 | GPU | Model | Controller Mode | Trainer Mode | Code |
 |---|---|---|---|---|
 | 4× B200 | `Qwen/Qwen3.5-9B` | K8s | Sync and async | [Source](https://github.com/microsoft/agent-lightning/tree/main/examples/swe_smith) |
@@ -24,7 +26,7 @@ uv pip install docker
 
 Machine A also requires Docker, `kubectl`, and access to the Kubernetes cluster.
 
-On **Machine B (GPU training machine)**, use the [training setup and launch instructions](../examples/swe_smith/README.md).
+On **Machine B (GPU training machine)**, use the [training setup and launch instructions](arbas/TRAINING.md).
 
 ## Data Preparation
 
@@ -42,12 +44,12 @@ The resulting data contains approximately 6,000 training examples and 400 valida
 
 For experiments using the larger splits, download the pre-split dataset archive from
 [Google Drive](https://drive.google.com/file/d/1q19DP53l4rldvBR2dkUhbaPI_mHVBVL1/view?usp=drive_link)
-on the GPU machine. The current `training.yaml` points to these larger splits.
+on the GPU machine. ARBAS uses its own dataset and manifest.
 
 The larger splits contain these files:
 
-- `examples/swe_smith/train_dataset_mixed.jsonl`
-- `examples/swe_smith/val_dataset_filtered.jsonl`
+- `train_dataset_mixed.jsonl`
+- `val_dataset_filtered.jsonl`
 
 When using `run.sh`, set custom paths in the experiment YAML under `data.train_files` and `data.val_files`.
 
@@ -57,7 +59,7 @@ The launcher prepares the selected SWE-smith base images on the machine that run
 To prefetch those images manually, run the following on that machine:
 
 ```bash
-python -m examples.swe_smith.pull_images --config examples/swe_smith/training.yaml
+python -m arbas.images --dataset /path/to/train.jsonl
 ```
 
 Use the experiment YAML for your run. Add `--list` to see the selected image names without pulling them.
@@ -65,7 +67,7 @@ Use the experiment YAML for your run. Add `--list` to see the selected image nam
 ## Training
 
 Start the three roles in order: server, controller, trainer. All experiment settings
-come from the GPU machine's YAML file. See the [SWE-smith instructions](../examples/swe_smith/README.md)
+come from the GPU machine's YAML file. See the [SWE-smith instructions](arbas/TRAINING.md)
 for the current commands, machine-specific connection settings, and log locations.
 
 ## Preventing Reward Hacking

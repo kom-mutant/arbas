@@ -1,0 +1,20 @@
+base: training.yaml
+
+experiment:
+  name: swe-smith-2b-pilot-qwen-fixed
+
+data:
+  max_train_instances: 10
+  train_batch_size: 2
+  shuffle: false
+
+agents:
+  openrouter_prices:
+    qwen/qwen4-35b-a3b: [0.030, 0.180]
+  subagent:
+    model: qwen/qwen4-35b-a3b
+    quantizations: [fp8]
+    max_price: {prompt: 0.030, completion: 0.180}
+  oracle:
+    models: []
+    learn: false
